@@ -975,18 +975,13 @@ class BrandHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Row(
     children: [
-      Container(
-        width: 38,
-        height: 38,
-        decoration: BoxDecoration(
-          color: AppColors.green,
-          borderRadius: BorderRadius.circular(10),
-        ),
-        alignment: Alignment.center,
-        child: const Icon(
-          Icons.grid_view_rounded,
-          color: Colors.white,
-          size: 22,
+      ClipRRect(
+        borderRadius: BorderRadius.circular(10),
+        child: Image.asset(
+          'assets/icon/app_icon.png',
+          width: 40,
+          height: 40,
+          fit: BoxFit.cover,
         ),
       ),
       const SizedBox(width: 10),
@@ -1059,9 +1054,9 @@ class HomePage extends StatelessWidget {
       children: [
         const BrandHeader(),
         const SizedBox(height: 24),
-        const Text(
-          'Minggu, 1 November 2026',
-          style: TextStyle(
+        Text(
+          _formatTodayIndonesian(),
+          style: const TextStyle(
             color: AppColors.muted,
             fontSize: 14,
             fontWeight: FontWeight.w500,
@@ -2558,7 +2553,7 @@ class SettingsPage extends StatelessWidget {
         const SizedBox(height: 12),
         const Center(
           child: Text(
-            'Stepping Grid Trainer · Versi 1.0.0 (Produksi)',
+            'Stepping Grid Trainer · Versi 1.1.0 (Final)',
             style: TextStyle(color: AppColors.muted, fontSize: 12),
           ),
         ),
@@ -4691,4 +4686,32 @@ class _PrivacyInfoDialog extends StatelessWidget {
       ),
     ],
   );
+}
+
+String _formatTodayIndonesian() {
+  final now = DateTime.now();
+  const days = [
+    'Senin',
+    'Selasa',
+    'Rabu',
+    'Kamis',
+    'Jumat',
+    'Sabtu',
+    'Minggu',
+  ];
+  const months = [
+    'Januari',
+    'Februari',
+    'Maret',
+    'April',
+    'Mei',
+    'Juni',
+    'Juli',
+    'Agustus',
+    'September',
+    'Oktober',
+    'November',
+    'Desember',
+  ];
+  return '${days[now.weekday - 1]}, ${now.day} ${months[now.month - 1]} ${now.year}';
 }

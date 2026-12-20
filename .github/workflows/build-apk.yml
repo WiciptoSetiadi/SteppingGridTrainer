@@ -33,28 +33,41 @@ jobs:
         run: flutter pub get
 
       - name: Build APK (Release)
-        run: flutter build apk --release
+        run: |
+          flutter build apk --release
+          cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/SteppingGridTrainer-v1.1.0-final.apk
 
       - name: Upload APK to Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: SteppingGridTrainer-app-release
-          path: build/app/outputs/flutter-apk/app-release.apk
+          path: |
+            build/app/outputs/flutter-apk/app-release.apk
+            build/app/outputs/flutter-apk/SteppingGridTrainer-v1.1.0-final.apk
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         if: github.ref == 'refs/heads/main'
         with:
-          tag_name: v1.0.0-build-${{ github.run_number }}
-          name: Stepping Grid Trainer v1.0.0 (Release APK)
+          tag_name: v1.1.0-build-${{ github.run_number }}
+          name: Stepping Grid Trainer v1.1.0 (Final Release APK)
+          make_latest: true
           body: |
-            ## 📱 Stepping Grid Trainer - Android APK Release
-            
-            Aplikasi terapi jalan interaktif pasca-stroke terhubung ke Supabase Cloud dan hardware IoT matras ESP32.
-            
-            ### 📥 Download & Install:
-            1. Download file `app-release.apk` di bawah.
-            2. Buka file APK di ponsel Android Anda (Redmi Note 11).
-            3. Izinkan penginstalan dari sumber tidak dikenal jika diminta (*Allow from this source*).
-            4. Buka aplikasi **Stepping Grid Trainer**.
-          files: build/app/outputs/flutter-apk/app-release.apk
+            ## 📱 Stepping Grid Trainer v1.1.0 — Final Android Installer (APK)
+
+            Aplikasi terapi jalan interaktif pasca-stroke terhubung ke **Supabase Cloud** dan hardware **IoT Matras ESP32** (`ADVAN MF01-83405B`).
+
+            ### ✨ Fitur Final:
+            - **Ikon Aplikasi & Splash Screen Kustom**: Ikon Stepping Grid Trainer resmi (Adaptive Icon + Round Icon Android) menggantikan ikon bawaan Flutter.
+            - **3 Mode Matras Dinamis + Animasi Langkah**: FSST 2×2, Lateral 1×4, dan Reactive T-Shape lengkap dengan simulasi langkah kaki & denyut target.
+            - **Tampilan Normal Nyaman & Ramah Lansia**: Kontras normal secara default, dengan opsi Kontras Tinggi dan ukuran teks fleksibel di Pengaturan.
+            - **Koneksi Wi-Fi Native Android**: Salin sandi MiFi otomatis (`085848719373`) dan langsung buka panel Wi-Fi HP.
+
+            ### 📥 Cara Download & Install:
+            1. Download file **`SteppingGridTrainer-v1.1.0-final.apk`** (atau `app-release.apk`) di bagian *Assets* di bawah.
+            2. Buka file APK tersebut di HP Android Anda.
+            3. Izinkan penginstalan dari sumber ini (*Allow from this source*) jika diminta.
+            4. Tekan **Install / Perbarui**, lalu buka aplikasi **Stepping Grid Trainer**.
+          files: |
+            build/app/outputs/flutter-apk/SteppingGridTrainer-v1.1.0-final.apk
+            build/app/outputs/flutter-apk/app-release.apk
