@@ -3417,10 +3417,8 @@ class _DeviceConnectionSheetState extends State<_DeviceConnectionSheet> {
             ),
             const SizedBox(height: 6),
             const Text(
-              '1. Pastikan HP dan Matras ESP32 terhubung ke Wi-Fi yang sama (bisa Wi-Fi rumah, hotspot HP, kampus, atau MiFi).
-'
-              '2. Tekan "Pindai & Hubungkan Matras (Wi-Fi Sama)" — aplikasi otomatis menemukan matras di jaringan.
-'
+              '1. Pastikan HP dan Matras ESP32 terhubung ke Wi-Fi yang sama (bisa Wi-Fi rumah, hotspot HP, kampus, atau MiFi).\n'
+              '2. Tekan "Pindai & Hubungkan Matras (Wi-Fi Sama)" — aplikasi otomatis menemukan matras di jaringan.\n'
               '3. Ingin ganti Wi-Fi di alat matras? Tahan Ubin 1 + Ubin 4 saat menyalakan alat, hubungkan HP ke "SteppingGrid-Setup", lalu buka 192.168.4.1.',
               style: TextStyle(color: AppColors.muted, fontSize: 12.5, height: 1.45),
             ),
