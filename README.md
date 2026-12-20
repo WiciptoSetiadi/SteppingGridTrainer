@@ -8,12 +8,12 @@ Sistem Terapi Jalan Interaktif Berbasis ESP32 dengan *Interactive Visual-Auditor
 
 ---
 
-## 📥 Download & Install APK Android (Versi Final v1.1.0)
+## 📥 Download & Install APK Android (Versi Final v1.2.0)
 
-Installer Android resmi (dengan ikon aplikasi kustom, animasi 3 mode matras, tampilan normal nyaman, dan integrasi MiFi `ADVAN MF01-83405B` / ESP32) tersedia langsung di halaman **GitHub Releases**:
+Installer Android resmi (dengan ikon aplikasi kustom, **koneksi Wi-Fi apapun yang sama** secara otomatis, animasi 3 mode matras, dan tampilan normal nyaman) tersedia langsung di halaman **GitHub Releases**:
 
 - 👉 **[Unduh Installer APK Terbaru (GitHub Releases Latest)](https://github.com/WiciptoSetiadi/SteppingGridTrainer/releases/latest)**
-- 👉 **[Direct Download `SteppingGridTrainer-v1.1.0-final.apk`](https://github.com/WiciptoSetiadi/SteppingGridTrainer/releases/latest/download/SteppingGridTrainer-v1.1.0-final.apk)**
+- 👉 **[Direct Download `SteppingGridTrainer-v1.2.0-final.apk`](https://github.com/WiciptoSetiadi/SteppingGridTrainer/releases/latest/download/SteppingGridTrainer-v1.2.0-final.apk)**
 
 **Cara Install di HP Android:**
 1. Unduh file APK melalui tautan di atas menggunakan browser HP.

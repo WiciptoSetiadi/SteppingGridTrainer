@@ -6,6 +6,48 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
+class WifiNetworkInfo {
+  const WifiNetworkInfo({
+    this.enabled = false,
+    this.connected = false,
+    this.ssid = '',
+    this.ip = '',
+    this.subnetPrefix = '',
+  });
+
+  final bool enabled;
+  final bool connected;
+  final String ssid;
+  final String ip;
+  final String subnetPrefix;
+
+  String get displayName {
+    if (ssid.isNotEmpty) return ssid;
+    if (connected && ip.isNotEmpty) return 'Wi-Fi Lokal ($ip)';
+    if (connected) return 'Wi-Fi Aktif';
+    if (enabled) return 'Wi-Fi Menyala (Belum tersambung)';
+    return 'Wi-Fi Nonaktif';
+  }
+}
+
+class MatrasDiscoveryResult {
+  const MatrasDiscoveryResult({
+    required this.found,
+    required this.source,
+    this.matrasIp,
+    this.wifiName = '',
+    this.deviceCode = 'SGT-01',
+    this.message = '',
+  });
+
+  final bool found;
+  final String source; // 'local_wifi' | 'cloud' | 'none'
+  final String? matrasIp;
+  final String wifiName;
+  final String deviceCode;
+  final String message;
+}
+
 class DeviceService {
   static const _channel = MethodChannel('com.steppinggrid.trainer/device');
 
@@ -42,6 +84,23 @@ class DeviceService {
     }
   }
 
+  static Future<WifiNetworkInfo> getWifiInfo() async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>('getWifiInfo');
+      if (raw != null) {
+        return WifiNetworkInfo(
+          enabled: raw['enabled'] == true,
+          connected: raw['connected'] == true,
+          ssid: (raw['ssid'] ?? '').toString(),
+          ip: (raw['ip'] ?? '').toString(),
+          subnetPrefix: (raw['subnetPrefix'] ?? '').toString(),
+        );
+      }
+    } catch (_) {}
+    final enabled = await isWifiEnabled();
+    return WifiNetworkInfo(enabled: enabled, connected: enabled);
+  }
+
   static Future<void> vibrate({int durationMs = 100, bool enabled = true}) async {
     if (!enabled) return;
     try {
@@ -59,6 +118,290 @@ class DeviceService {
     try {
       SystemSound.play(SystemSoundType.click);
     } catch (_) {}
+  }
+}
+
+class MatrasDiscoveryService {
+  static const int udpDiscoveryPort = 4210;
+  static const String discoveryProbe = 'STEPPING_GRID_DISCOVER';
+
+  static Future<Map<String, dynamic>?> fetchMatrasStatus(
+    String host, {
+    Duration timeout = const Duration(milliseconds: 1800),
+  }) async {
+    final cleanHost = host.trim().replaceAll(RegExp(r'^https?://'), '').split('/').first;
+    if (cleanHost.isEmpty) return null;
+    final client = HttpClient();
+    client.connectionTimeout = timeout;
+    try {
+      final request = await client
+          .getUrl(Uri.parse('http://$cleanHost/status'))
+          .timeout(timeout);
+      final response = await request.close().timeout(timeout);
+      if (response.statusCode == 200) {
+        final body = await response.transform(utf8.decoder).join().timeout(timeout);
+        final decoded = jsonDecode(body);
+        if (decoded is Map<String, dynamic>) {
+          return decoded;
+        }
+      }
+    } catch (_) {
+    } finally {
+      client.close(force: true);
+    }
+    return null;
+  }
+
+  static Future<bool> sendCommandToMatras(
+    String host,
+    String path, {
+    Duration timeout = const Duration(milliseconds: 1500),
+  }) async {
+    final cleanHost = host.trim().replaceAll(RegExp(r'^https?://'), '').split('/').first;
+    if (cleanHost.isEmpty) return false;
+    final client = HttpClient();
+    client.connectionTimeout = timeout;
+    try {
+      final request = await client
+          .getUrl(Uri.parse('http://$cleanHost$path'))
+          .timeout(timeout);
+      final response = await request.close().timeout(timeout);
+      await response.drain<void>();
+      return response.statusCode >= 200 && response.statusCode < 300;
+    } catch (_) {
+      return false;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  static Future<MatrasDiscoveryResult?> _discoverViaUdp(
+    WifiNetworkInfo wifi,
+  ) async {
+    RawDatagramSocket? socket;
+    try {
+      socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+      socket.broadcastEnabled = true;
+
+      final completer = Completer<MatrasDiscoveryResult?>();
+      final probeBytes = utf8.encode(discoveryProbe);
+
+      socket.listen((event) {
+        if (event == RawSocketEvent.read && !completer.isCompleted) {
+          final datagram = socket?.receive();
+          if (datagram == null) return;
+          try {
+            final text = utf8.decode(datagram.data).trim();
+            if (text.contains('STEPPING_GRID') || text.contains('SGT-') || text.startsWith('{')) {
+              String ip = datagram.address.address;
+              String ssid = wifi.ssid;
+              String code = 'SGT-01';
+              if (text.startsWith('{')) {
+                final data = jsonDecode(text) as Map<String, dynamic>;
+                ip = (data['ip'] ?? ip).toString();
+                if ((data['ssid'] ?? '').toString().isNotEmpty) {
+                  ssid = data['ssid'].toString();
+                }
+                if ((data['device_code'] ?? '').toString().isNotEmpty) {
+                  code = data['device_code'].toString();
+                }
+              }
+              completer.complete(
+                MatrasDiscoveryResult(
+                  found: true,
+                  source: 'local_wifi',
+                  matrasIp: ip,
+                  wifiName: ssid.isNotEmpty ? ssid : 'Wi-Fi Sama',
+                  deviceCode: code,
+                  message: 'Matras $code ditemukan otomatis di Wi-Fi yang sama ($ip)!',
+                ),
+              );
+            }
+          } catch (_) {}
+        }
+      });
+
+      void sendProbes() {
+        try {
+          socket?.send(probeBytes, InternetAddress('255.255.255.255'), udpDiscoveryPort);
+        } catch (_) {}
+        if (wifi.subnetPrefix.isNotEmpty) {
+          try {
+            socket?.send(
+              probeBytes,
+              InternetAddress('${wifi.subnetPrefix}255'),
+              udpDiscoveryPort,
+            );
+          } catch (_) {}
+        }
+      }
+
+      sendProbes();
+      Future.delayed(const Duration(milliseconds: 400), () {
+        if (!completer.isCompleted) sendProbes();
+      });
+      Future.delayed(const Duration(milliseconds: 900), () {
+        if (!completer.isCompleted) sendProbes();
+      });
+
+      return await completer.future.timeout(
+        const Duration(milliseconds: 1800),
+        onTimeout: () => null,
+      );
+    } catch (_) {
+      return null;
+    } finally {
+      socket?.close();
+    }
+  }
+
+  static Future<MatrasDiscoveryResult?> _discoverViaMdns(
+    WifiNetworkInfo wifi,
+  ) async {
+    final data = await fetchMatrasStatus(
+      'steppinggrid.local',
+      timeout: const Duration(milliseconds: 1600),
+    );
+    if (data != null) {
+      final ip = (data['ip'] ?? 'steppinggrid.local').toString();
+      final ssid = (data['ssid'] ?? wifi.ssid).toString();
+      final code = (data['device_code'] ?? 'SGT-01').toString();
+      return MatrasDiscoveryResult(
+        found: true,
+        source: 'local_wifi',
+        matrasIp: ip,
+        wifiName: ssid.isNotEmpty ? ssid : 'Wi-Fi Sama',
+        deviceCode: code,
+        message: 'Matras $code terhubung via Wi-Fi lokal ($ip)!',
+      );
+    }
+    return null;
+  }
+
+  static Future<MatrasDiscoveryResult?> _checkCloudFallback(
+    WifiNetworkInfo wifi,
+  ) async {
+    final client = HttpClient();
+    client.connectionTimeout = const Duration(seconds: 3);
+    try {
+      final request = await client
+          .getUrl(
+            Uri.parse(
+              'https://rtvtralxxvzxitdqjrco.supabase.co/rest/v1/device?device_code=eq.SGT-01&select=*',
+            ),
+          )
+          .timeout(const Duration(seconds: 3));
+      request.headers.set(
+        'apikey',
+        'sb_publishable_9Z8VFKtqUnlXfWyzXgMi3g_udj5JQ5r',
+      );
+      request.headers.set(
+        'Authorization',
+        'Bearer sb_publishable_9Z8VFKtqUnlXfWyzXgMi3g_udj5JQ5r',
+      );
+      final response = await request.close().timeout(const Duration(seconds: 3));
+      if (response.statusCode == 200) {
+        final body = await response.transform(utf8.decoder).join();
+        final list = jsonDecode(body) as List<dynamic>;
+        if (list.isNotEmpty) {
+          final dev = list.first as Map<String, dynamic>;
+          final lastSeen = DateTime.tryParse((dev['last_seen_at'] ?? '').toString());
+          final isRecent =
+              lastSeen != null && DateTime.now().difference(lastSeen).inMinutes < 5;
+          final isOnline = isRecent || dev['status'] == 'online';
+          if (isOnline) {
+            final netLabel = wifi.ssid.isNotEmpty ? wifi.ssid : 'Wi-Fi & Cloud';
+            return MatrasDiscoveryResult(
+              found: true,
+              source: 'cloud',
+              wifiName: netLabel,
+              deviceCode: (dev['device_code'] ?? 'SGT-01').toString(),
+              message: 'Matras SGT-01 terdeteksi Online via Wi-Fi & Cloud Supabase!',
+            );
+          }
+        }
+      }
+    } catch (_) {
+    } finally {
+      client.close(force: true);
+    }
+    return null;
+  }
+
+  /// Pindai matras ESP32 secara otomatis di Wi-Fi APAPUN yang sedang dipakai HP.
+  static Future<MatrasDiscoveryResult> discoverOnSameWifi({
+    String? manualIp,
+    String? lastKnownIp,
+  }) async {
+    final wifi = await DeviceService.getWifiInfo();
+
+    // 1. Jika pengguna memasukkan IP manual, cek langsung
+    if (manualIp != null && manualIp.trim().isNotEmpty) {
+      final cleanIp = manualIp.trim();
+      final status = await fetchMatrasStatus(cleanIp, timeout: const Duration(seconds: 2));
+      if (status != null) {
+        final ip = (status['ip'] ?? cleanIp).toString();
+        final ssid = (status['ssid'] ?? wifi.ssid).toString();
+        final code = (status['device_code'] ?? 'SGT-01').toString();
+        return MatrasDiscoveryResult(
+          found: true,
+          source: 'local_wifi',
+          matrasIp: ip,
+          wifiName: ssid.isNotEmpty ? ssid : 'Wi-Fi Lokal',
+          deviceCode: code,
+          message: 'Matras $code berhasil terhubung di IP $ip!',
+        );
+      }
+      return MatrasDiscoveryResult(
+        found: false,
+        source: 'none',
+        wifiName: wifi.displayName,
+        message: 'Tidak ada respon dari $cleanIp. Pastikan HP & Matras di Wi-Fi yang sama.',
+      );
+    }
+
+    // 2. Cek IP terakhir yang diketahui secara cepat jika ada
+    if (lastKnownIp != null && lastKnownIp.trim().isNotEmpty) {
+      final status = await fetchMatrasStatus(
+        lastKnownIp.trim(),
+        timeout: const Duration(milliseconds: 900),
+      );
+      if (status != null) {
+        final ip = (status['ip'] ?? lastKnownIp.trim()).toString();
+        final ssid = (status['ssid'] ?? wifi.ssid).toString();
+        final code = (status['device_code'] ?? 'SGT-01').toString();
+        return MatrasDiscoveryResult(
+          found: true,
+          source: 'local_wifi',
+          matrasIp: ip,
+          wifiName: ssid.isNotEmpty ? ssid : 'Wi-Fi Sama',
+          deviceCode: code,
+          message: 'Matras $code terhubung otomatis di Wi-Fi yang sama ($ip)!',
+        );
+      }
+    }
+
+    // 3. Jalankan UDP Broadcast Discovery + mDNS (steppinggrid.local) secara paralel
+    final localResults = await Future.wait<MatrasDiscoveryResult?>([
+      _discoverViaUdp(wifi),
+      _discoverViaMdns(wifi),
+    ]);
+    for (final res in localResults) {
+      if (res != null && res.found) return res;
+    }
+
+    // 4. Fallback: periksa Cloud Supabase jika router memblokir UDP LAN
+    final cloudRes = await _checkCloudFallback(wifi);
+    if (cloudRes != null && cloudRes.found) return cloudRes;
+
+    return MatrasDiscoveryResult(
+      found: false,
+      source: 'none',
+      wifiName: wifi.displayName,
+      message: wifi.connected
+          ? 'Matras SGT-01 belum ditemukan di Wi-Fi ini. Pastikan matras menyala di Wi-Fi yang sama.'
+          : 'HP belum tersambung ke Wi-Fi. Sambungkan HP & Matras ke Wi-Fi yang sama.',
+    );
   }
 }
 
@@ -139,9 +482,36 @@ class _MainScreenState extends State<MainScreen> {
   int _selectedTab = 0;
   bool _showTraining = false;
   bool _matrasConnected = false;
-  bool _isCheckingCloud = false;
+  bool _isVirtualMode = false;
+  bool _isScanningMatras = false;
+  String? _connectedMatrasIp;
+  String _connectedWifiName = '';
   double _fontScale = 1.0;
   String _selectedTextSizeLabel = 'Standar';
+
+  @override
+  void initState() {
+    super.initState();
+    // Otomatis pindai matras di Wi-Fi yang sedang aktif saat aplikasi dibuka
+    _autoScanOnStartup();
+  }
+
+  Future<void> _autoScanOnStartup() async {
+    final wifi = await DeviceService.getWifiInfo();
+    if (!mounted || !wifi.connected) return;
+    final res = await MatrasDiscoveryService.discoverOnSameWifi(
+      lastKnownIp: _connectedMatrasIp,
+    );
+    if (!mounted) return;
+    if (res.found) {
+      setState(() {
+        _matrasConnected = true;
+        _isVirtualMode = false;
+        _connectedMatrasIp = res.matrasIp;
+        _connectedWifiName = res.wifiName;
+      });
+    }
+  }
 
   // Profil Pasien
   String _patientName = 'Budi Santoso';
@@ -202,72 +572,42 @@ class _MainScreenState extends State<MainScreen> {
     ),
   ];
 
-  // Periksa Status Matras SGT-01 ke Supabase REST API
-  Future<void> _checkSupabaseDeviceStatus() async {
-    setState(() => _isCheckingCloud = true);
-    try {
-      final client = HttpClient();
-      client.connectionTimeout = const Duration(seconds: 4);
-      final request = await client.getUrl(
-        Uri.parse(
-          'https://rtvtralxxvzxitdqjrco.supabase.co/rest/v1/device?device_code=eq.SGT-01&select=*',
-        ),
-      );
-      request.headers.set(
-        'apikey',
-        'sb_publishable_9Z8VFKtqUnlXfWyzXgMi3g_udj5JQ5r',
-      );
-      request.headers.set(
-        'Authorization',
-        'Bearer sb_publishable_9Z8VFKtqUnlXfWyzXgMi3g_udj5JQ5r',
-      );
-      final response = await request.close().timeout(
-        const Duration(seconds: 4),
-      );
-      if (response.statusCode == 200) {
-        final body = await response.transform(utf8.decoder).join();
-        final list = jsonDecode(body) as List<dynamic>;
-        if (list.isNotEmpty) {
-          final dev = list.first as Map<String, dynamic>;
-          final lastSeen = DateTime.tryParse(dev['last_seen_at'] ?? '');
-          final isRecent =
-              lastSeen != null &&
-              DateTime.now().difference(lastSeen).inMinutes < 5;
-          setState(() {
-            _matrasConnected = isRecent || dev['status'] == 'online';
-            _isCheckingCloud = false;
-          });
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text(
-                  _matrasConnected
-                      ? 'Matras SGT-01 terdeteksi Online di Cloud Supabase!'
-                      : 'Matras terdaftar di Cloud, namun saat ini sedang offline (Nyalakan matras).',
-                ),
-                backgroundColor:
-                    _matrasConnected ? AppColors.green : Colors.orange.shade800,
-                duration: const Duration(seconds: 3),
-              ),
-            );
-          }
-          return;
-        }
+  // Pindai & Hubungkan Matras Otomatis di Wi-Fi Apapun yang Sama (UDP + mDNS + Cloud)
+  Future<MatrasDiscoveryResult> _scanAndConnectMatras({
+    String? manualIp,
+    bool showSnackBar = true,
+  }) async {
+    setState(() => _isScanningMatras = true);
+    final res = await MatrasDiscoveryService.discoverOnSameWifi(
+      manualIp: manualIp,
+      lastKnownIp: _connectedMatrasIp,
+    );
+    if (!mounted) return res;
+
+    setState(() {
+      _isScanningMatras = false;
+      if (res.found) {
+        _matrasConnected = true;
+        _isVirtualMode = false;
+        _connectedMatrasIp = res.matrasIp;
+        _connectedWifiName = res.wifiName;
       }
-    } catch (_) {}
-    setState(() => _isCheckingCloud = false);
-    if (mounted) {
+    });
+
+    if (showSnackBar) {
+      DeviceService.vibrate(
+        durationMs: res.found ? 120 : 60,
+        enabled: _preferences['vibration'] ?? true,
+      );
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'Tidak dapat menghubungi Cloud saat ini. Mengaktifkan Mode Matras Virtual.',
-          ),
-          backgroundColor: AppColors.green,
-          duration: Duration(seconds: 3),
+        SnackBar(
+          content: Text(res.message),
+          backgroundColor: res.found ? AppColors.green : Colors.orange.shade800,
+          duration: const Duration(seconds: 3),
         ),
       );
-      setState(() => _matrasConnected = true);
     }
+    return res;
   }
 
   void _openDeviceConnectionSheet() {
@@ -277,23 +617,26 @@ class _MainScreenState extends State<MainScreen> {
       backgroundColor: Colors.transparent,
       builder: (sheetContext) => _DeviceConnectionSheet(
         isConnected: _matrasConnected,
-        isCheckingCloud: _isCheckingCloud,
-        onCheckCloud: _checkSupabaseDeviceStatus,
-        onConnectDirect: () {
-          setState(() => _matrasConnected = true);
-          Navigator.pop(sheetContext);
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text(
-                'Matras SGT-01 Berhasil Terhubung ke ADVAN MF01-83405B!',
-              ),
-              backgroundColor: AppColors.green,
-              duration: Duration(seconds: 3),
-            ),
+        isVirtualMode: _isVirtualMode,
+        connectedIp: _connectedMatrasIp,
+        connectedWifiName: _connectedWifiName,
+        onScanSameWifi: ({String? manualIp}) async {
+          final res = await _scanAndConnectMatras(
+            manualIp: manualIp,
+            showSnackBar: true,
           );
+          if (res.found && sheetContext.mounted) {
+            Navigator.pop(sheetContext);
+          }
+          return res;
         },
         onDisconnect: () {
-          setState(() => _matrasConnected = false);
+          setState(() {
+            _matrasConnected = false;
+            _isVirtualMode = false;
+            _connectedMatrasIp = null;
+            _connectedWifiName = '';
+          });
           Navigator.pop(sheetContext);
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
@@ -303,17 +646,26 @@ class _MainScreenState extends State<MainScreen> {
             ),
           );
         },
-        onToggleVirtual: (connected) {
-          setState(() => _matrasConnected = connected);
+        onToggleVirtual: (enabled) {
+          setState(() {
+            _matrasConnected = enabled;
+            _isVirtualMode = enabled;
+            if (enabled) {
+              _connectedMatrasIp = null;
+              _connectedWifiName = 'Mode Virtual';
+            } else {
+              _connectedWifiName = '';
+            }
+          });
           Navigator.pop(sheetContext);
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
               content: Text(
-                connected
-                    ? 'Mode Uji Coba Virtual Aktif (Matras Terhubung)'
+                enabled
+                    ? 'Mode Uji Coba Virtual Aktif (Latihan langsung di layar)'
                     : 'Mode Matras Dinonaktifkan',
               ),
-              backgroundColor: connected ? AppColors.green : Colors.grey.shade700,
+              backgroundColor: enabled ? AppColors.green : Colors.grey.shade700,
               duration: const Duration(seconds: 2),
             ),
           );
@@ -733,6 +1085,7 @@ class _MainScreenState extends State<MainScreen> {
                               child: _showTraining
                                   ? InteractiveTrainingScreen(
                                       isConnected: _matrasConnected,
+                                      matrasIp: _connectedMatrasIp,
                                       audioEnabled: _preferences['audio'] ?? true,
                                       vibrationEnabled: _preferences['vibration'] ?? true,
                                       onBack: () =>
@@ -746,6 +1099,9 @@ class _MainScreenState extends State<MainScreen> {
                                         HomePage(
                                           patientName: _patientName,
                                           connected: _matrasConnected,
+                                          isVirtualMode: _isVirtualMode,
+                                          connectedWifiName: _connectedWifiName,
+                                          connectedMatrasIp: _connectedMatrasIp,
                                           onManageMat: _openDeviceConnectionSheet,
                                           onStartTraining: () =>
                                               setState(() => _showTraining = true),
@@ -774,6 +1130,9 @@ class _MainScreenState extends State<MainScreen> {
                                           patientName: _patientName,
                                           patientCondition: _patientCondition,
                                           connected: _matrasConnected,
+                                          isVirtualMode: _isVirtualMode,
+                                          connectedWifiName: _connectedWifiName,
+                                          connectedMatrasIp: _connectedMatrasIp,
                                           textSizeLabel: _selectedTextSizeLabel,
                                           reminderTime: _reminderTime,
                                           preferences: _preferences,
@@ -1030,6 +1389,9 @@ class HomePage extends StatelessWidget {
   const HomePage({
     required this.patientName,
     required this.connected,
+    this.isVirtualMode = false,
+    this.connectedWifiName = '',
+    this.connectedMatrasIp,
     required this.onManageMat,
     required this.onStartTraining,
     required this.onShowHistory,
@@ -1040,6 +1402,9 @@ class HomePage extends StatelessWidget {
 
   final String patientName;
   final bool connected;
+  final bool isVirtualMode;
+  final String connectedWifiName;
+  final String? connectedMatrasIp;
   final VoidCallback onManageMat;
   final VoidCallback onStartTraining;
   final VoidCallback onShowHistory;
@@ -1121,7 +1486,9 @@ class HomePage extends StatelessWidget {
                     children: [
                       Text(
                         connected
-                            ? 'Matras SGT-01 Terhubung'
+                            ? (isVirtualMode
+                                ? 'Mode Simulasi Matras Aktif'
+                                : 'Matras SGT-01 Terhubung')
                             : 'Matras Belum Terhubung',
                         style: TextStyle(
                           color: connected
@@ -1134,8 +1501,12 @@ class HomePage extends StatelessWidget {
                       const SizedBox(height: 2),
                       Text(
                         connected
-                            ? 'ADVAN MF01-83405B · Siap digunakan'
-                            : 'SGT-01 · Ketuk untuk hubungkan via Wi-Fi',
+                            ? (isVirtualMode
+                                ? 'Uji coba langsung di layar · Ketuk untuk ubah'
+                                : (connectedMatrasIp != null && connectedMatrasIp!.isNotEmpty
+                                    ? '${connectedWifiName.isNotEmpty ? connectedWifiName : "Wi-Fi Sama"} ($connectedMatrasIp) · Siap'
+                                    : '${connectedWifiName.isNotEmpty ? connectedWifiName : "Wi-Fi Sama"} · Siap digunakan'))
+                            : 'Sambungkan HP & Matras ke Wi-Fi apa saja yang sama',
                         style: TextStyle(
                           color: connected
                               ? AppColors.muted
@@ -2110,6 +2481,9 @@ class SettingsPage extends StatelessWidget {
     required this.patientName,
     required this.patientCondition,
     required this.connected,
+    this.isVirtualMode = false,
+    this.connectedWifiName = '',
+    this.connectedMatrasIp,
     required this.textSizeLabel,
     required this.reminderTime,
     required this.preferences,
@@ -2128,6 +2502,9 @@ class SettingsPage extends StatelessWidget {
   final String patientName;
   final String patientCondition;
   final bool connected;
+  final bool isVirtualMode;
+  final String connectedWifiName;
+  final String? connectedMatrasIp;
   final String textSizeLabel;
   final String reminderTime;
   final Map<String, bool> preferences;
@@ -2265,8 +2642,10 @@ class SettingsPage extends StatelessWidget {
                         ),
                         Text(
                           connected
-                              ? 'Terhubung ke ADVAN MF01-83405B'
-                              : 'Belum terhubung ke Wi-Fi MiFi',
+                              ? (isVirtualMode
+                                  ? 'Mode Uji Coba Virtual Aktif'
+                                  : 'Terhubung di ${connectedWifiName.isNotEmpty ? connectedWifiName : "Wi-Fi Sama"}')
+                              : 'Belum terhubung ke Wi-Fi yang sama',
                           style: TextStyle(
                             color: connected
                                 ? AppColors.green
@@ -2291,7 +2670,7 @@ class SettingsPage extends StatelessWidget {
                     style: TextStyle(color: AppColors.muted, fontSize: 13),
                   ),
                   Text(
-                    'v1.0.0 (ESP32 DevKit)',
+                    'v1.2.0 (Universal Wi-Fi ESP32)',
                     style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
                   ),
                 ],
@@ -2299,14 +2678,19 @@ class SettingsPage extends StatelessWidget {
               const SizedBox(height: 8),
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: const [
-                  Text(
-                    'Gateway MiFi',
+                children: [
+                  const Text(
+                    'Alamat IP Matras',
                     style: TextStyle(color: AppColors.muted, fontSize: 13),
                   ),
                   Text(
-                    '192.168.0.1',
-                    style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+                    connectedMatrasIp != null && connectedMatrasIp!.isNotEmpty
+                        ? connectedMatrasIp!
+                        : 'Otomatis (Wi-Fi Sama)',
+                    style: const TextStyle(
+                      fontWeight: FontWeight.w600,
+                      fontSize: 13,
+                    ),
                   ),
                 ],
               ),
@@ -2553,7 +2937,7 @@ class SettingsPage extends StatelessWidget {
         const SizedBox(height: 12),
         const Center(
           child: Text(
-            'Stepping Grid Trainer · Versi 1.1.0 (Final)',
+            'Stepping Grid Trainer · Versi 1.2.0 (Final)',
             style: TextStyle(color: AppColors.muted, fontSize: 12),
           ),
         ),
@@ -2563,22 +2947,24 @@ class SettingsPage extends StatelessWidget {
 }
 
 // ==============================================================================
-// MODAL BOTTOM SHEET: KONEKSI WI-FI & ESP32 MATRAS
+// MODAL BOTTOM SHEET: KONEKSI WI-FI UNIVERSAL (WI-FI APAPUN YANG SAMA)
 // ==============================================================================
 class _DeviceConnectionSheet extends StatefulWidget {
   const _DeviceConnectionSheet({
     required this.isConnected,
-    required this.isCheckingCloud,
-    required this.onCheckCloud,
-    required this.onConnectDirect,
+    required this.isVirtualMode,
+    this.connectedIp,
+    this.connectedWifiName = '',
+    required this.onScanSameWifi,
     required this.onDisconnect,
     required this.onToggleVirtual,
   });
 
   final bool isConnected;
-  final bool isCheckingCloud;
-  final VoidCallback onCheckCloud;
-  final VoidCallback onConnectDirect;
+  final bool isVirtualMode;
+  final String? connectedIp;
+  final String connectedWifiName;
+  final Future<MatrasDiscoveryResult> Function({String? manualIp}) onScanSameWifi;
   final VoidCallback onDisconnect;
   final ValueChanged<bool> onToggleVirtual;
 
@@ -2587,47 +2973,47 @@ class _DeviceConnectionSheet extends StatefulWidget {
 }
 
 class _DeviceConnectionSheetState extends State<_DeviceConnectionSheet> {
-  bool _isWifiOn = true;
+  WifiNetworkInfo _wifiInfo = const WifiNetworkInfo();
   bool _isCheckingDevice = true;
+  bool _isScanning = false;
+  bool _showManualIp = false;
+  String? _lastScanHint;
+  final TextEditingController _manualIpCtrl = TextEditingController();
 
   @override
   void initState() {
     super.initState();
-    _checkDeviceWifiState();
+    if (widget.connectedIp != null && widget.connectedIp!.isNotEmpty) {
+      _manualIpCtrl.text = widget.connectedIp!;
+    }
+    _refreshPhoneWifiInfo();
   }
 
-  Future<void> _checkDeviceWifiState() async {
-    final enabled = await DeviceService.isWifiEnabled();
+  @override
+  void dispose() {
+    _manualIpCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _refreshPhoneWifiInfo() async {
+    final info = await DeviceService.getWifiInfo();
     if (mounted) {
       setState(() {
-        _isWifiOn = enabled;
+        _wifiInfo = info;
         _isCheckingDevice = false;
       });
     }
   }
 
-  void _copyPassword() {
-    Clipboard.setData(const ClipboardData(text: '085848719373'));
-    DeviceService.vibrate(durationMs: 80, enabled: true);
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Text('Kata sandi "085848719373" berhasil disalin ke clipboard!'),
-        backgroundColor: AppColors.green,
-        duration: Duration(seconds: 2),
-      ),
-    );
-  }
-
-  void _openDeviceWifiPanel() async {
-    await Clipboard.setData(const ClipboardData(text: '085848719373'));
-    await DeviceService.vibrate(durationMs: 100, enabled: true);
+  Future<void> _openDeviceWifiPanel() async {
+    await DeviceService.vibrate(durationMs: 80, enabled: true);
     await DeviceService.enableWifi();
     await DeviceService.openWifiPanel();
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
-            'Membuka panel Wi-Fi HP... Sandi (085848719373) otomatis disalin! Silakan pilih "ADVAN MF01-83405B".',
+            'Pilih Wi-Fi apa saja yang sama dengan Matras ESP32, lalu kembali dan tekan Pindai Otomatis.',
           ),
           backgroundColor: AppColors.green,
           duration: Duration(seconds: 4),
@@ -2635,325 +3021,424 @@ class _DeviceConnectionSheetState extends State<_DeviceConnectionSheet> {
       );
     }
     await Future.delayed(const Duration(seconds: 2));
-    _checkDeviceWifiState();
+    _refreshPhoneWifiInfo();
+  }
+
+  Future<void> _runScan({String? manualIp}) async {
+    if (_isScanning) return;
+    setState(() {
+      _isScanning = true;
+      _lastScanHint = manualIp != null
+          ? 'Menghubungi matras di $manualIp...'
+          : 'Memindai matras di Wi-Fi yang sama...';
+    });
+    await _refreshPhoneWifiInfo();
+    final res = await widget.onScanSameWifi(manualIp: manualIp);
+    if (mounted) {
+      setState(() {
+        _isScanning = false;
+        _lastScanHint = res.message;
+      });
+    }
   }
 
   @override
-  Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.fromLTRB(24, 16, 24, 28),
-    decoration: const BoxDecoration(
-      color: Colors.white,
-      borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
-    ),
-    child: SingleChildScrollView(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Center(
-            child: Container(
-              width: 44,
-              height: 4,
-              decoration: BoxDecoration(
-                color: AppColors.border,
-                borderRadius: BorderRadius.circular(4),
+  Widget build(BuildContext context) => Padding(
+    padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
+    child: Container(
+      padding: const EdgeInsets.fromLTRB(24, 16, 24, 28),
+      decoration: const BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Center(
+              child: Container(
+                width: 44,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: AppColors.border,
+                  borderRadius: BorderRadius.circular(4),
+                ),
               ),
             ),
-          ),
-          const SizedBox(height: 18),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              const Text(
-                'Koneksi Matras IoT',
-                style: TextStyle(
-                  color: AppColors.forest,
-                  fontSize: 22,
-                  fontWeight: FontWeight.bold,
+            const SizedBox(height: 18),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                const Text(
+                  'Koneksi Matras Wi-Fi',
+                  style: TextStyle(
+                    color: AppColors.forest,
+                    fontSize: 22,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: widget.isConnected ? AppColors.softGreen : AppColors.amberBg,
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  child: Text(
+                    widget.isConnected
+                        ? (widget.isVirtualMode ? 'Mode Virtual' : 'Matras Online')
+                        : 'Belum Terhubung',
+                    style: TextStyle(
+                      color: widget.isConnected ? AppColors.green : AppColors.amberText,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 12,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            const Text(
+              'Mendukung Wi-Fi apa saja! Cukup sambungkan HP dan Matras ESP32 ke jaringan Wi-Fi yang sama (hotspot HP, Wi-Fi rumah, kampus, atau MiFi).',
+              style: TextStyle(color: AppColors.muted, fontSize: 13, height: 1.4),
+            ),
+            const SizedBox(height: 14),
+
+            // Status Wi-Fi HP Saat Ini (Dinamis untuk Wi-Fi Apapun)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              decoration: BoxDecoration(
+                color: _wifiInfo.connected ? AppColors.softGreen : AppColors.amberBg,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: _wifiInfo.connected ? AppColors.green : AppColors.amberBorder,
                 ),
               ),
+              child: Row(
+                children: [
+                  Icon(
+                    _wifiInfo.connected ? Icons.wifi_rounded : Icons.wifi_off_rounded,
+                    color: _wifiInfo.connected ? AppColors.green : AppColors.amberText,
+                    size: 22,
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          _isCheckingDevice
+                              ? 'Memeriksa jaringan Wi-Fi HP...'
+                              : _wifiInfo.displayName,
+                          style: TextStyle(
+                            color: _wifiInfo.connected ? AppColors.forest : AppColors.amberText,
+                            fontWeight: FontWeight.bold,
+                            fontSize: 13,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          _wifiInfo.ip.isNotEmpty
+                              ? 'IP HP: ${_wifiInfo.ip} · Siap pindai matras di jaringan ini'
+                              : (_wifiInfo.enabled
+                                  ? 'Sambungkan HP ke Wi-Fi yang sama dengan matras'
+                                  : 'Nyalakan Wi-Fi HP terlebih dahulu'),
+                          style: const TextStyle(color: AppColors.muted, fontSize: 11),
+                        ),
+                      ],
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: _openDeviceWifiPanel,
+                    child: const Text(
+                      'Pilih Wi-Fi',
+                      style: TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+
+            // Ringkasan Koneksi Matras
+            Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: AppColors.soft,
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(color: AppColors.border),
+              ),
+              child: Column(
+                children: [
+                  _WifiInfoRow(
+                    label: 'Mode Jaringan',
+                    value: 'Universal (Wi-Fi Sama)',
+                    icon: Icons.hub_rounded,
+                  ),
+                  const SizedBox(height: 8),
+                  _WifiInfoRow(
+                    label: 'IP Matras',
+                    value: widget.connectedIp != null && widget.connectedIp!.isNotEmpty
+                        ? widget.connectedIp!
+                        : 'Auto-Detect (UDP/mDNS)',
+                    icon: Icons.router_rounded,
+                    isCopyable: widget.connectedIp != null && widget.connectedIp!.isNotEmpty,
+                  ),
+                  const SizedBox(height: 8),
+                  const _WifiInfoRow(
+                    label: 'ID Perangkat',
+                    value: 'SGT-01 (ESP32 DevKit)',
+                    icon: Icons.memory_rounded,
+                  ),
+                ],
+              ),
+            ),
+
+            if (_lastScanHint != null) ...[
+              const SizedBox(height: 10),
               Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                 decoration: BoxDecoration(
-                  color: widget.isConnected ? AppColors.softGreen : AppColors.amberBg,
-                  borderRadius: BorderRadius.circular(20),
+                  color: const Color(0xFFF1F5F9),
+                  borderRadius: BorderRadius.circular(10),
                 ),
                 child: Text(
-                  widget.isConnected ? 'Matras Online' : 'Matras Offline',
-                  style: TextStyle(
-                    color: widget.isConnected ? AppColors.green : AppColors.amberText,
-                    fontWeight: FontWeight.bold,
+                  _lastScanHint!,
+                  style: const TextStyle(
+                    color: AppColors.forest,
                     fontSize: 12,
+                    fontWeight: FontWeight.w600,
                   ),
                 ),
               ),
             ],
-          ),
-          const SizedBox(height: 12),
+            const SizedBox(height: 16),
 
-          // Status Hardware Wi-Fi HP
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-            decoration: BoxDecoration(
-              color: _isWifiOn ? AppColors.softGreen : AppColors.amberBg,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(
-                color: _isWifiOn ? AppColors.green : AppColors.amberBorder,
-              ),
-            ),
-            child: Row(
-              children: [
-                Icon(
-                  _isWifiOn ? Icons.wifi_rounded : Icons.wifi_off_rounded,
-                  color: _isWifiOn ? AppColors.green : AppColors.amberText,
-                  size: 20,
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        _isCheckingDevice
-                            ? 'Memeriksa Wi-Fi HP...'
-                            : (_isWifiOn ? 'Wi-Fi HP: Aktif / Menyala' : 'Wi-Fi HP: Mati / Nonaktif'),
-                        style: TextStyle(
-                          color: _isWifiOn ? AppColors.forest : AppColors.amberText,
-                          fontWeight: FontWeight.bold,
-                          fontSize: 13,
+            // Tombol Utama: Pindai & Hubungkan Otomatis di Wi-Fi yang Sama
+            SizedBox(
+              width: double.infinity,
+              height: 52,
+              child: FilledButton.icon(
+                onPressed: _isScanning ? null : () => _runScan(),
+                icon: _isScanning
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2.2,
+                          color: Colors.white,
                         ),
-                      ),
-                      Text(
-                        _isWifiOn
-                            ? 'Siap tersambung ke router ADVAN MF01'
-                            : 'Nyalakan Wi-Fi untuk menghubungkan ke matras',
-                        style: const TextStyle(color: AppColors.muted, fontSize: 11),
-                      ),
-                    ],
+                      )
+                    : const Icon(Icons.radar_rounded, size: 22),
+                label: Text(
+                  _isScanning
+                      ? 'Memindai Matras di Wi-Fi Ini...'
+                      : 'Pindai & Hubungkan Matras (Wi-Fi Sama)',
+                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+                ),
+                style: FilledButton.styleFrom(
+                  backgroundColor: AppColors.green,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
                   ),
                 ),
-                TextButton(
-                  onPressed: _openDeviceWifiPanel,
-                  child: const Text('Buka', style: TextStyle(fontWeight: FontWeight.bold)),
-                ),
-              ],
+              ),
             ),
-          ),
-          const SizedBox(height: 12),
+            const SizedBox(height: 10),
 
-          // Informasi Jaringan MiFi ADVAN MF01
-          Container(
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              color: AppColors.soft,
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(color: AppColors.border),
-            ),
-            child: Column(
-              children: [
-                const _WifiInfoRow(
-                  label: 'Nama SSID (MiFi)',
-                  value: 'ADVAN MF01-83405B',
-                  icon: Icons.wifi,
+            // Tombol 2: Buka Menu Wi-Fi HP (Pilih Wi-Fi Apapun)
+            SizedBox(
+              width: double.infinity,
+              height: 46,
+              child: OutlinedButton.icon(
+                onPressed: _openDeviceWifiPanel,
+                icon: const Icon(Icons.wifi_find_rounded, size: 20),
+                label: const Text(
+                  'Buka Pengaturan Wi-Fi HP',
+                  style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
                 ),
-                const SizedBox(height: 8),
-                _WifiInfoRow(
-                  label: 'Kata Sandi',
-                  value: '085848719373',
-                  icon: Icons.key_rounded,
-                  isCopyable: true,
-                ),
-                const SizedBox(height: 8),
-                const _WifiInfoRow(
-                  label: 'IP Gateway Router',
-                  value: '192.168.0.1',
-                  icon: Icons.router_rounded,
-                ),
-                const SizedBox(height: 8),
-                const _WifiInfoRow(
-                  label: 'ID Perangkat',
-                  value: 'SGT-01 (ESP32 DevKit)',
-                  icon: Icons.memory_rounded,
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 16),
-
-          // Tombol 1: Nyalakan Wi-Fi & Buka Sambungan HP (Akses Nyata Hardware)
-          SizedBox(
-            width: double.infinity,
-            height: 50,
-            child: FilledButton.icon(
-              onPressed: _openDeviceWifiPanel,
-              icon: const Icon(Icons.wifi_find_rounded, size: 20),
-              label: const Text(
-                '⚡ Nyalakan & Buka Menu Wi-Fi HP',
-                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
-              ),
-              style: FilledButton.styleFrom(
-                backgroundColor: AppColors.deepGreen,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(14),
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(height: 10),
-
-          // Tombol 2: Hubungkan / Putuskan Matras
-          SizedBox(
-            width: double.infinity,
-            height: 50,
-            child: FilledButton.icon(
-              onPressed: widget.isConnected ? widget.onDisconnect : widget.onConnectDirect,
-              icon: Icon(
-                widget.isConnected ? Icons.link_off_rounded : Icons.link_rounded,
-                size: 20,
-              ),
-              label: Text(
-                widget.isConnected
-                    ? 'Putuskan Koneksi Matras'
-                    : 'Hubungkan ke Matras (ADVAN MF01)',
-                style: const TextStyle(
-                  fontWeight: FontWeight.bold,
-                  fontSize: 15,
-                ),
-              ),
-              style: FilledButton.styleFrom(
-                backgroundColor:
-                    widget.isConnected ? Colors.blueGrey : AppColors.green,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(14),
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(height: 10),
-
-          // Tombol 3: Salin Kata Sandi Wi-Fi
-          SizedBox(
-            width: double.infinity,
-            height: 44,
-            child: OutlinedButton.icon(
-              onPressed: _copyPassword,
-              icon: const Icon(Icons.copy_rounded, size: 18),
-              label: const Text(
-                'Salin Kata Sandi (085848719373)',
-                style: TextStyle(fontWeight: FontWeight.w600),
-              ),
-              style: OutlinedButton.styleFrom(
-                foregroundColor: AppColors.forest,
-                side: const BorderSide(color: AppColors.border),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(14),
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(height: 10),
-
-          // Tombol 4: Cek Status Cloud
-          SizedBox(
-            width: double.infinity,
-            height: 46,
-            child: OutlinedButton.icon(
-              onPressed: widget.isCheckingCloud ? null : widget.onCheckCloud,
-              icon: widget.isCheckingCloud
-                  ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.cloud_sync_rounded, size: 20),
-              label: Text(
-                widget.isCheckingCloud
-                    ? 'Memeriksa Cloud Supabase...'
-                    : 'Periksa Status Matras di Cloud',
-                style: const TextStyle(fontWeight: FontWeight.w600),
-              ),
-              style: OutlinedButton.styleFrom(
-                foregroundColor: AppColors.green,
-                side: const BorderSide(color: AppColors.green),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(14),
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(height: 12),
-
-          // Mode Uji Coba Virtual
-          Container(
-            padding: const EdgeInsets.all(14),
-            decoration: BoxDecoration(
-              color: widget.isConnected ? AppColors.softGreen : Colors.white,
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(color: AppColors.border),
-            ),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                const Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'Mode Uji Coba Virtual',
-                        style: TextStyle(
-                          color: AppColors.forest,
-                          fontSize: 15,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                      Text(
-                        'Uji latihan langsung di layar tanpa matras fisik',
-                        style: TextStyle(color: AppColors.muted, fontSize: 12),
-                      ),
-                    ],
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: AppColors.deepGreen,
+                  side: const BorderSide(color: AppColors.green),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
                   ),
                 ),
-                Switch(
-                  value: widget.isConnected,
-                  activeColor: AppColors.green,
-                  onChanged: (val) {
-                    widget.onToggleVirtual(val);
-                  },
+              ),
+            ),
+
+            if (widget.isConnected) ...[
+              const SizedBox(height: 10),
+              SizedBox(
+                width: double.infinity,
+                height: 44,
+                child: OutlinedButton.icon(
+                  onPressed: widget.onDisconnect,
+                  icon: const Icon(Icons.link_off_rounded, size: 18),
+                  label: const Text(
+                    'Putuskan Koneksi Matras',
+                    style: TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: Colors.redAccent,
+                    side: BorderSide(color: Colors.redAccent.withValues(alpha: 0.45)),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                  ),
                 ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 18),
-          const Text(
-            'Panduan Sambungan 3 Langkah:',
-            style: TextStyle(
-              color: AppColors.forest,
-              fontSize: 14,
-              fontWeight: FontWeight.bold,
-            ),
-          ),
-          const SizedBox(height: 8),
-          const Text(
-            '1. Nyalakan MiFi ADVAN MF01 Anda.\n'
-            '2. Pastikan HP dan Matras ESP32 terhubung ke Wi-Fi ADVAN MF01-83405B.\n'
-            '3. Tekan "Hubungkan ke Matras" di atas untuk menghubungkan aplikasi.',
-            style: TextStyle(color: AppColors.muted, fontSize: 13, height: 1.45),
-          ),
-          const SizedBox(height: 12),
-          Center(
-            child: TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text(
-                'Tutup',
-                style: TextStyle(
-                  color: AppColors.muted,
-                  fontWeight: FontWeight.bold,
+              ),
+            ],
+
+            const SizedBox(height: 12),
+
+            // Opsi Lanjutan: Input IP Matras Manual (jika router kampus/kantor blokir broadcast)
+            InkWell(
+              onTap: () => setState(() => _showManualIp = !_showManualIp),
+              borderRadius: BorderRadius.circular(10),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 6),
+                child: Row(
+                  children: [
+                    Icon(
+                      _showManualIp
+                          ? Icons.expand_less_rounded
+                          : Icons.expand_more_rounded,
+                      color: AppColors.muted,
+                      size: 20,
+                    ),
+                    const SizedBox(width: 6),
+                    const Text(
+                      'Sambung manual lewat IP di layar LCD Matras',
+                      style: TextStyle(
+                        color: AppColors.muted,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ),
-          ),
-        ],
+            if (_showManualIp) ...[
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _manualIpCtrl,
+                      keyboardType: TextInputType.url,
+                      decoration: InputDecoration(
+                        hintText: 'Contoh: 192.168.1.45',
+                        isDense: true,
+                        filled: true,
+                        fillColor: AppColors.soft,
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          borderSide: const BorderSide(color: AppColors.border),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton(
+                    onPressed: _isScanning
+                        ? null
+                        : () {
+                            final ip = _manualIpCtrl.text.trim();
+                            if (ip.isNotEmpty) {
+                              _runScan(manualIp: ip);
+                            }
+                          },
+                    style: FilledButton.styleFrom(
+                      backgroundColor: AppColors.deepGreen,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 14,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                    ),
+                    child: const Text('Sambung'),
+                  ),
+                ],
+              ),
+            ],
+            const SizedBox(height: 12),
+
+            // Mode Uji Coba Virtual
+            Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: widget.isVirtualMode ? AppColors.softGreen : Colors.white,
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(color: AppColors.border),
+              ),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Mode Uji Coba Virtual',
+                          style: TextStyle(
+                            color: AppColors.forest,
+                            fontSize: 15,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                        Text(
+                          'Uji latihan langsung di layar tanpa matras fisik',
+                          style: TextStyle(color: AppColors.muted, fontSize: 12),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Switch(
+                    value: widget.isVirtualMode,
+                    activeColor: AppColors.green,
+                    onChanged: (val) => widget.onToggleVirtual(val),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 16),
+            const Text(
+              'Cara Sambung ke Wi-Fi Apapun:',
+              style: TextStyle(
+                color: AppColors.forest,
+                fontSize: 14,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+            const SizedBox(height: 6),
+            const Text(
+              '1. Pastikan HP dan Matras ESP32 terhubung ke Wi-Fi yang sama (bisa Wi-Fi rumah, hotspot HP, kampus, atau MiFi).
+'
+              '2. Tekan "Pindai & Hubungkan Matras (Wi-Fi Sama)" — aplikasi otomatis menemukan matras di jaringan.
+'
+              '3. Ingin ganti Wi-Fi di alat matras? Tahan Ubin 1 + Ubin 4 saat menyalakan alat, hubungkan HP ke "SteppingGrid-Setup", lalu buka 192.168.4.1.',
+              style: TextStyle(color: AppColors.muted, fontSize: 12.5, height: 1.45),
+            ),
+            const SizedBox(height: 10),
+            Center(
+              child: TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text(
+                  'Tutup',
+                  style: TextStyle(
+                    color: AppColors.muted,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
       ),
     ),
   );
@@ -3017,6 +3502,7 @@ class _WifiInfoRow extends StatelessWidget {
 class InteractiveTrainingScreen extends StatefulWidget {
   const InteractiveTrainingScreen({
     required this.isConnected,
+    this.matrasIp,
     this.audioEnabled = true,
     this.vibrationEnabled = true,
     required this.onBack,
@@ -3025,6 +3511,7 @@ class InteractiveTrainingScreen extends StatefulWidget {
   });
 
   final bool isConnected;
+  final String? matrasIp;
   final bool audioEnabled;
   final bool vibrationEnabled;
   final VoidCallback onBack;
@@ -3065,6 +3552,8 @@ class _InteractiveTrainingScreenState extends State<InteractiveTrainingScreen>
   bool _isDemoActive = false;
   int _demoStepIndex = 0;
   Timer? _demoTimer;
+  Timer? _hwPollTimer;
+  int _lastHwStep = -1;
 
   @override
   void initState() {
@@ -3082,8 +3571,61 @@ class _InteractiveTrainingScreenState extends State<InteractiveTrainingScreen>
   void dispose() {
     _pulseController.dispose();
     _demoTimer?.cancel();
+    _hwPollTimer?.cancel();
     _timer?.cancel();
     super.dispose();
+  }
+
+  void _startHardwarePolling() {
+    _hwPollTimer?.cancel();
+    final ip = widget.matrasIp;
+    if (ip == null || ip.isEmpty) return;
+    _lastHwStep = -1;
+
+    _hwPollTimer = Timer.periodic(const Duration(milliseconds: 350), (t) async {
+      if (!mounted || !_isRunning) {
+        t.cancel();
+        return;
+      }
+      final data = await MatrasDiscoveryService.fetchMatrasStatus(
+        ip,
+        timeout: const Duration(milliseconds: 600),
+      );
+      if (!mounted || !_isRunning || data == null) return;
+
+      final hwState = (data['state'] ?? '').toString();
+      final hwStep = (data['step'] is num) ? (data['step'] as num).toInt() : 0;
+      final hwTarget = (data['target_tile'] is num)
+          ? (data['target_tile'] as num).toInt()
+          : _targetTile;
+      final hwWaitHome = data['waiting_home'] == true;
+
+      if (hwState == 'finished') {
+        _correctHits = _totalSteps;
+        _finishTraining(fromHardware: true);
+        return;
+      }
+
+      if (hwState == 'running') {
+        final stepChanged = hwStep != _lastHwStep && hwStep > 0;
+        if (stepChanged) {
+          _lastHwStep = hwStep;
+          _correctHits = hwStep;
+          DeviceService.vibrate(durationMs: 80, enabled: widget.vibrationEnabled);
+          DeviceService.playAudioFeedback(enabled: widget.audioEnabled);
+        }
+        setState(() {
+          if (_selectedModeIndex == 2) {
+            _reactiveRound = hwStep;
+            _isWaitingForHome = hwWaitHome;
+            _targetTile = hwWaitHome ? 1 : hwTarget;
+          } else {
+            _currentStep = hwStep;
+            _targetTile = hwTarget;
+          }
+        });
+      }
+    });
   }
 
   void _onSelectMode(int index) {
@@ -3103,6 +3645,12 @@ class _InteractiveTrainingScreenState extends State<InteractiveTrainingScreen>
         _isWaitingForHome = true;
       }
     });
+    if (widget.matrasIp != null && widget.matrasIp!.isNotEmpty) {
+      MatrasDiscoveryService.sendCommandToMatras(
+        widget.matrasIp!,
+        '/mode?m=$index',
+      );
+    }
     DeviceService.vibrate(
       durationMs: 60,
       enabled: widget.vibrationEnabled,
@@ -3187,6 +3735,15 @@ class _InteractiveTrainingScreenState extends State<InteractiveTrainingScreen>
     DeviceService.vibrate(durationMs: 150, enabled: widget.vibrationEnabled);
     DeviceService.playAudioFeedback(enabled: widget.audioEnabled);
 
+    // Jika matras fisik terhubung di Wi-Fi yang sama, kirim perintah mulai langsung
+    if (widget.matrasIp != null && widget.matrasIp!.isNotEmpty) {
+      MatrasDiscoveryService.sendCommandToMatras(
+        widget.matrasIp!,
+        '/start?m=$_selectedModeIndex',
+      );
+      _startHardwarePolling();
+    }
+
     _stopwatch = Stopwatch()..start();
     _timer = Timer.periodic(const Duration(milliseconds: 100), (timer) {
       if (!mounted) return;
@@ -3264,9 +3821,15 @@ class _InteractiveTrainingScreenState extends State<InteractiveTrainingScreen>
     }
   }
 
-  void _finishTraining() {
+  void _finishTraining({bool fromHardware = false}) {
     _stopwatch.stop();
     _timer?.cancel();
+    _hwPollTimer?.cancel();
+    if (!fromHardware &&
+        widget.matrasIp != null &&
+        widget.matrasIp!.isNotEmpty) {
+      MatrasDiscoveryService.sendCommandToMatras(widget.matrasIp!, '/stop');
+    }
     setState(() => _isRunning = false);
 
     final totalAttempts = _correctHits + _wrongHits;
@@ -4549,10 +5112,10 @@ class _HelpCenterDialog extends StatelessWidget {
           ),
           SizedBox(height: 4),
           Text(
-            '• Nyalakan modem MiFi ADVAN MF01.\n'
-            '• Sambungkan HP ke Wi-Fi ADVAN MF01-83405B.\n'
-            '• Sandi: 085848719373 (Gateway: 192.168.0.1).\n'
-            '• ESP32 akan mengirim heartbeat ke Supabase secara berkala.',
+            '• Sambungkan HP dan Matras ESP32 ke Wi-Fi apa saja yang sama (Wi-Fi rumah, hotspot HP, kampus, atau MiFi).\n'
+            '• Buka menu Koneksi Matras lalu tekan "Pindai & Hubungkan Matras (Wi-Fi Sama)".\n'
+            '• Aplikasi otomatis mendeteksi matras di jaringan lokal (UDP/mDNS) maupun Cloud Supabase.\n'
+            '• Untuk memindahkan matras ESP32 ke Wi-Fi baru, tahan Ubin 1 + Ubin 4 saat menyalakan alat, lalu hubungkan HP ke "SteppingGrid-Setup" (192.168.4.1).',
             style: TextStyle(fontSize: 13, color: AppColors.muted, height: 1.4),
           ),
           SizedBox(height: 12),
