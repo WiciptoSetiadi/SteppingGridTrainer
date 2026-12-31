@@ -3,8 +3,17 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_svg/flutter_svg.dart';
+import 'models/rehabilitation_schedule.dart';
+import 'models/training_config.dart';
+import 'screens/schedule_page.dart';
+import 'services/supabase_service.dart';
+import 'theme/app_motion.dart';
+import 'theme/app_palette.dart';
+import 'widgets/history_trend_chart.dart';
+import 'widgets/manual_training_config_dialog.dart';
 
 class WifiNetworkInfo {
   const WifiNetworkInfo({
@@ -152,23 +161,38 @@ class MatrasDiscoveryService {
     return null;
   }
 
+  static const String _envPairingToken =
+      String.fromEnvironment('MATRAS_PAIRING_TOKEN', defaultValue: '');
+
+  static String _runtimePairingToken = _envPairingToken;
+
+  static void setPairingToken(String token) {
+    _runtimePairingToken = token.trim();
+  }
+
   static Future<bool> sendCommandToMatras(
     String host,
     String path, {
+    String? pairingToken,
     Duration timeout = const Duration(milliseconds: 1500),
   }) async {
     final cleanHost = host.trim().replaceAll(RegExp(r'^https?://'), '').split('/').first;
     if (cleanHost.isEmpty) return false;
+    final token = (pairingToken ?? _runtimePairingToken).trim();
     final client = HttpClient();
     client.connectionTimeout = timeout;
     try {
       final request = await client
-          .getUrl(Uri.parse('http://$cleanHost$path'))
+          .postUrl(Uri.parse('http://$cleanHost$path'))
           .timeout(timeout);
+      if (token.isNotEmpty) {
+        request.headers.set('X-Pairing-Token', token);
+      }
       final response = await request.close().timeout(timeout);
       await response.drain<void>();
       return response.statusCode >= 200 && response.statusCode < 300;
-    } catch (_) {
+    } catch (e) {
+      debugPrint('[MatrasDiscovery] Command $path gagal: ${e.runtimeType}');
       return false;
     } finally {
       client.close(force: true);
@@ -281,24 +305,21 @@ class MatrasDiscoveryService {
   static Future<MatrasDiscoveryResult?> _checkCloudFallback(
     WifiNetworkInfo wifi,
   ) async {
+    final supa = SupabaseService.instance;
+    if (!supa.isConfigured) {
+      return null;
+    }
     final client = HttpClient();
     client.connectionTimeout = const Duration(seconds: 3);
     try {
+      final base = supa.supabaseUrl.replaceAll(RegExp(r'/+$'), '');
       final request = await client
           .getUrl(
-            Uri.parse(
-              'https://rtvtralxxvzxitdqjrco.supabase.co/rest/v1/device?device_code=eq.SGT-01&select=*',
-            ),
+            Uri.parse('$base/rest/v1/device?device_code=eq.SGT-01&select=*'),
           )
           .timeout(const Duration(seconds: 3));
-      request.headers.set(
-        'apikey',
-        'sb_publishable_9Z8VFKtqUnlXfWyzXgMi3g_udj5JQ5r',
-      );
-      request.headers.set(
-        'Authorization',
-        'Bearer sb_publishable_9Z8VFKtqUnlXfWyzXgMi3g_udj5JQ5r',
-      );
+      request.headers.set('apikey', supa.supabaseAnonKey);
+      request.headers.set('Authorization', 'Bearer ${supa.supabaseAnonKey}');
       final response = await request.close().timeout(const Duration(seconds: 3));
       if (response.statusCode == 200) {
         final body = await response.transform(utf8.decoder).join();
@@ -405,7 +426,41 @@ class MatrasDiscoveryService {
   }
 }
 
-void main() => runApp(const SteppingGridApp());
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  if (const bool.fromEnvironment('MEASURE_FRAMES')) {
+    final uiMs = <double>[];
+    final rasterMs = <double>[];
+    final totalMs = <double>[];
+    var janky = 0;
+    SchedulerBinding.instance.addTimingsCallback((timings) {
+      for (final t in timings) {
+        final ui = t.buildDuration.inMicroseconds / 1000.0;
+        final ras = t.rasterDuration.inMicroseconds / 1000.0;
+        final tot = t.totalSpan.inMicroseconds / 1000.0;
+        uiMs.add(ui);
+        rasterMs.add(ras);
+        totalMs.add(tot);
+        if (tot > 16.67) janky++;
+      }
+      if (uiMs.length >= 10) {
+        double pct(List<double> xs, double p) {
+          final s = List<double>.of(xs)..sort();
+          final idx = ((s.length - 1) * p).round();
+          return s[idx];
+        }
+        debugPrint(
+          '[FrameTiming] n=${uiMs.length} '
+          'ui_p50=${pct(uiMs, 0.50).toStringAsFixed(2)}ms ui_p95=${pct(uiMs, 0.95).toStringAsFixed(2)}ms '
+          'raster_p50=${pct(rasterMs, 0.50).toStringAsFixed(2)}ms raster_p95=${pct(rasterMs, 0.95).toStringAsFixed(2)}ms '
+          'total_p50=${pct(totalMs, 0.50).toStringAsFixed(2)}ms total_p95=${pct(totalMs, 0.95).toStringAsFixed(2)}ms '
+          'janky=$janky/${uiMs.length}',
+        );
+      }
+    });
+  }
+  runApp(const SteppingGridApp());
+}
 
 abstract final class AppColors {
   static const canvas = Color(0xFFF7F7F1);
@@ -456,15 +511,19 @@ class SteppingGridApp extends StatelessWidget {
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         useMaterial3: true,
-        scaffoldBackgroundColor: AppColors.canvas,
+        scaffoldBackgroundColor: AppPalette.standard.canvas,
         colorScheme: ColorScheme.fromSeed(
-          seedColor: AppColors.green,
-        ).copyWith(primary: AppColors.green, surface: AppColors.canvas),
+          seedColor: AppPalette.standard.primary,
+        ).copyWith(
+          primary: AppPalette.standard.primary,
+          surface: AppPalette.standard.surface,
+        ),
         fontFamily: 'Inter',
         textTheme: const TextTheme(
           bodyLarge: TextStyle(color: AppColors.forest),
           bodyMedium: TextStyle(color: AppColors.forest),
         ),
+        extensions: const [AppPalette.standard],
       ),
       home: const MainScreen(),
     );
@@ -479,19 +538,67 @@ class MainScreen extends StatefulWidget {
 }
 
 class _MainScreenState extends State<MainScreen> {
+  final GlobalKey<_InteractiveTrainingScreenState> _trainingKey =
+      GlobalKey<_InteractiveTrainingScreenState>();
   int _selectedTab = 0;
   bool _showTraining = false;
   bool _matrasConnected = false;
   bool _isVirtualMode = false;
-  bool _isScanningMatras = false;
   String? _connectedMatrasIp;
   String _connectedWifiName = '';
   double _fontScale = 1.0;
   String _selectedTextSizeLabel = 'Standar';
 
+  // Demo mode is strictly active ONLY when Supabase is not configured via --dart-define.
+  // Production mode never silently falls back to synthetic sessions or schedules.
+  final bool _isDemoMode = !SupabaseService.instance.isConfigured;
+
+  // PR-02 & PR-03 state (planned schedules strictly separated from actual session history)
+  ManualTrainingConfig? _pendingManualConfig;
+  int? _activeScheduledId;
+  RehabilitationProgram? _activeProgram;
+  List<ScheduledTraining> _scheduledItems = [];
+
   @override
   void initState() {
     super.initState();
+    if (_isDemoMode) {
+      _activeProgram = RehabilitationProgram(
+        programId: 1,
+        userId: 0,
+        title: 'Program Rehabilitasi Mingguan',
+        startDate: DateTime(2026, 12, 28),
+        endDate: DateTime(2027, 1, 3),
+        createdAt: DateTime.utc(2026, 12, 28),
+      );
+      _scheduledItems = [
+        ScheduledTraining(
+          scheduleId: 1,
+          programId: 1,
+          userId: 0,
+          scheduledDate: DateTime(2026, 12, 31),
+          layoutId: 1,
+          modeId: 1,
+          plannedTempoMs: 1500,
+          plannedStepTimeoutMs: 10000,
+          plannedRepetitions: 2,
+          plannedTotalTargets: 8,
+        ),
+        ScheduledTraining(
+          scheduleId: 2,
+          programId: 1,
+          userId: 0,
+          scheduledDate: DateTime(2027, 1, 1),
+          layoutId: 2,
+          modeId: 1,
+          plannedTempoMs: 1600,
+          plannedStepTimeoutMs: 10000,
+          plannedRepetitions: 2,
+          plannedTotalTargets: 12,
+        ),
+      ];
+      _sessions.addAll(_demoSessions);
+    }
     // Otomatis pindai matras di Wi-Fi yang sedang aktif saat aplikasi dibuka
     _autoScanOnStartup();
   }
@@ -532,9 +639,12 @@ class _MainScreenState extends State<MainScreen> {
     'vibration': true,
   };
 
-  // Riwayat Sesi Latihan Realistis
-  final List<SessionRecord> _sessions = [
-    const SessionRecord(
+  // Riwayat sesi aktual (kosong pada mode produksi hingga klien auth/API tersedia)
+  final List<SessionRecord> _sessions = [];
+
+  // Data contoh khusus mode demo lokal (tidak pernah dipakai saat SUPABASE_* di-set)
+  static const List<SessionRecord> _demoSessions = [
+    SessionRecord(
       id: 'SES-101',
       modeName: 'FSST 2x2',
       dateText: 'Hari ini, 08.30',
@@ -546,7 +656,7 @@ class _MainScreenState extends State<MainScreen> {
       clinicalNote:
           'Keseimbangan dinamis baik saat melangkah maju dan lateral. Ritme terjaga stabil.',
     ),
-    const SessionRecord(
+    SessionRecord(
       id: 'SES-100',
       modeName: 'Lateral 1x4',
       dateText: 'Kemarin, 08.45',
@@ -558,7 +668,7 @@ class _MainScreenState extends State<MainScreen> {
       clinicalNote:
           'Langkah menyamping menunjukkan penambahan beban pada tungkai paretik sesuai target Hollands et al.',
     ),
-    const SessionRecord(
+    SessionRecord(
       id: 'SES-099',
       modeName: 'Reactive T-Shape',
       dateText: '28 Okt, 09.00',
@@ -577,7 +687,6 @@ class _MainScreenState extends State<MainScreen> {
     String? manualIp,
     bool showSnackBar = true,
   }) async {
-    setState(() => _isScanningMatras = true);
     final res = await MatrasDiscoveryService.discoverOnSameWifi(
       manualIp: manualIp,
       lastKnownIp: _connectedMatrasIp,
@@ -585,7 +694,6 @@ class _MainScreenState extends State<MainScreen> {
     if (!mounted) return res;
 
     setState(() {
-      _isScanningMatras = false;
       if (res.found) {
         _matrasConnected = true;
         _isVirtualMode = false;
@@ -951,50 +1059,185 @@ class _MainScreenState extends State<MainScreen> {
   }
 
   void _handleSessionCompleted(SessionRecord newRecord) {
+    final cameFromSchedule = _activeScheduledId != null;
     setState(() {
       _sessions.insert(0, newRecord);
+      if (cameFromSchedule) {
+        final targetId = _activeScheduledId!;
+        _scheduledItems = _scheduledItems.map((item) {
+          if (item.scheduleId == targetId &&
+              item.status != ScheduledTraining.statusCompleted) {
+            return item.copyWith(
+              status: ScheduledTraining.statusCompleted,
+              // Only link actualSessionId when backed by a real numeric DB session ID
+              actualSessionId: RegExp(r'^\d+$').hasMatch(newRecord.id)
+                  ? int.parse(newRecord.id)
+                  : null,
+            );
+          }
+          return item;
+        }).toList();
+        _activeScheduledId = null;
+      }
+      _pendingManualConfig = null;
       _showTraining = false;
-      _selectedTab = 1; // Beralih langsung ke tab Riwayat
+      // Context-aware return: Jadwal sessions return to Jadwal, ordinary sessions to Riwayat
+      _selectedTab = cameFromSchedule ? 2 : 1;
     });
 
-    // Kirim secara asinkron ke Supabase Cloud
+    if (cameFromSchedule) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Sesi terjadwal selesai & status jadwal diperbarui (demo lokal).')),
+      );
+    }
+
+    // Kirim hanya bila Supabase dikonfigurasi melalui --dart-define
     _uploadSessionToSupabase(newRecord);
   }
 
-  Future<void> _uploadSessionToSupabase(SessionRecord rec) async {
-    try {
-      final client = HttpClient();
-      client.connectionTimeout = const Duration(seconds: 4);
-      final req = await client.postUrl(
-        Uri.parse(
-          'https://rtvtralxxvzxitdqjrco.supabase.co/rest/v1/training_session',
+  Future<void> _addScheduledActivity() async {
+    if (_activeProgram == null) return;
+    final pickedDate = await showDatePicker(
+      context: context,
+      initialDate: DateTime.now(),
+      firstDate: _activeProgram!.startDate,
+      lastDate: DateTime(2028, 12, 31),
+    );
+    if (pickedDate == null || !mounted) return;
+
+    final config = await showDialog<ManualTrainingConfig>(
+      context: context,
+      builder: (_) => const ManualTrainingConfigDialog(
+        initialConfig: ManualTrainingConfig(
+          layoutId: 1,
+          modeId: 1,
+          modeName: 'Sekuensial',
+          patternTargetCount: 4,
+          targetTempoMs: 1500,
+          stepTimeoutMs: 10000,
+          repetitions: 2,
         ),
-      );
-      req.headers.set('Content-Type', 'application/json');
-      req.headers.set(
-        'apikey',
-        'sb_publishable_9Z8VFKtqUnlXfWyzXgMi3g_udj5JQ5r',
-      );
-      req.headers.set(
-        'Authorization',
-        'Bearer sb_publishable_9Z8VFKtqUnlXfWyzXgMi3g_udj5JQ5r',
-      );
-      req.headers.set('Prefer', 'return=minimal');
+      ),
+    );
+    if (config == null || !mounted) return;
 
-      final modeId = rec.modeName.contains('FSST')
-          ? 1
-          : (rec.modeName.contains('Lateral') ? 2 : 3);
+    setState(() {
+      _scheduledItems = [
+        ..._scheduledItems,
+        ScheduledTraining(
+          scheduleId: DateTime.now().millisecondsSinceEpoch,
+          programId: _activeProgram!.programId,
+          userId: 0,
+          scheduledDate: pickedDate,
+          layoutId: config.layoutId,
+          modeId: config.modeId,
+          plannedTempoMs: config.targetTempoMs,
+          plannedStepTimeoutMs: config.stepTimeoutMs,
+          plannedRepetitions: config.repetitions,
+          plannedTotalTargets: config.totalTargets,
+        ),
+      ];
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Aktivitas latihan ditambahkan ke jadwal (mode demo lokal).')),
+    );
+  }
 
-      req.write(
-        jsonEncode({
-          'user_id': 1,
-          'device_id': 1,
-          'mode_id': modeId,
-          'session_status': 'completed',
-        }),
-      );
-      await req.close().timeout(const Duration(seconds: 4));
-    } catch (_) {}
+  Future<void> _openCreateProgramDialog() async {
+    final titleCtrl = TextEditingController(
+      text: _activeProgram?.title ?? 'Program Rehabilitasi Baru',
+    );
+    final created = await showDialog<RehabilitationProgram>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Buat Program Latihan'),
+        content: TextField(
+          controller: titleCtrl,
+          decoration: const InputDecoration(
+            labelText: 'Nama Program',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Batal')),
+          FilledButton(
+            onPressed: () {
+              final title = titleCtrl.text.trim();
+              if (title.isEmpty) return;
+              final now = DateTime.now();
+              Navigator.pop(
+                ctx,
+                RehabilitationProgram(
+                  programId: now.millisecondsSinceEpoch,
+                  userId: 0,
+                  title: title,
+                  startDate: DateTime(now.year, now.month, now.day),
+                  endDate: DateTime(now.year, now.month, now.day + 6),
+                  createdAt: now.toUtc(),
+                ),
+              );
+            },
+            child: const Text('Simpan'),
+          ),
+        ],
+      ),
+    );
+    titleCtrl.dispose();
+    if (created != null && mounted) {
+      setState(() => _activeProgram = created);
+    }
+  }
+
+  Future<void> _rescheduleItem(ScheduledTraining item) async {
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: item.scheduledDate,
+      firstDate: DateTime(2026, 1, 1),
+      lastDate: DateTime(2028, 12, 31),
+    );
+    if (picked == null || !mounted) return;
+    setState(() {
+      _scheduledItems = _scheduledItems.map((s) {
+        if (s.scheduleId == item.scheduleId) {
+          return s.copyWith(
+            rescheduledFromDate: s.rescheduledFromDate ?? s.scheduledDate,
+            scheduledDate: picked,
+            rescheduleCount: s.rescheduleCount + 1,
+            status: ScheduledTraining.statusScheduled,
+          );
+        }
+        return s;
+      }).toList();
+    });
+  }
+
+  void _startScheduledItem(ScheduledTraining item) {
+    final patternLen = item.layoutId == 2 ? 6 : 4;
+    final cfg = ManualTrainingConfig(
+      layoutId: item.layoutId,
+      modeId: item.modeId,
+      modeName: item.layoutId == 2
+          ? 'Lateral 1x4'
+          : (item.modeId == 2 ? 'Acak Reaksi' : 'Sekuensial'),
+      patternTargetCount: patternLen,
+      targetTempoMs: item.plannedTempoMs,
+      stepTimeoutMs: item.plannedStepTimeoutMs,
+      repetitions: item.plannedRepetitions,
+    );
+    setState(() {
+      _activeScheduledId = item.scheduleId;
+      _pendingManualConfig = cfg;
+      _showTraining = true;
+    });
+  }
+
+  Future<void> _uploadSessionToSupabase(SessionRecord rec) async {
+    final supa = SupabaseService.instance;
+    if (!supa.isConfigured) {
+      debugPrint('[Supabase] Upload dilewati: SUPABASE_URL / SUPABASE_ANON_KEY belum di-set via --dart-define.');
+      return;
+    }
+    debugPrint('[Supabase] Mode terkonfigurasi: gunakan alur RPC create_session & device-sync terautentikasi (bukan user_id=1 hardcoded).');
   }
 
   void _handlePreferenceChanged(String key, bool value) {
@@ -1048,29 +1291,82 @@ class _MainScreenState extends State<MainScreen> {
   @override
   Widget build(BuildContext context) {
     final isHC = _preferences['contrast'] ?? false;
-    final scaffold = Scaffold(
-      backgroundColor: isHC ? const Color(0xFF0F172A) : AppColors.canvas,
-      body: SafeArea(
-        bottom: false,
-        child: Column(
-          children: [
-            if (isHC)
-              Container(
-                width: double.infinity,
-                color: const Color(0xFFFFD600),
-                padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 12),
-                child: const Center(
-                  child: Text(
-                    '👁️ MODE KONTRAS TINGGI AKTIF (VISUAL DIPERTAJAM)',
-                    style: TextStyle(
-                      color: Colors.black,
-                      fontWeight: FontWeight.w900,
-                      fontSize: 11,
-                      letterSpacing: 0.5,
+    final palette = isHC ? AppPalette.highContrast : AppPalette.standard;
+    final baseTheme = Theme.of(context);
+    final effectiveTheme = baseTheme.copyWith(
+      scaffoldBackgroundColor: palette.canvas,
+      cardColor: palette.surface,
+      dividerTheme: DividerThemeData(
+        color: palette.border,
+        thickness: isHC ? 1.5 : 1.0,
+      ),
+      dialogTheme: DialogThemeData(
+        backgroundColor: palette.surface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(24),
+          side: BorderSide(
+            color: palette.border,
+            width: isHC ? 1.5 : 0.0,
+          ),
+        ),
+      ),
+      colorScheme: baseTheme.colorScheme.copyWith(
+        primary: palette.primary,
+        onPrimary: palette.onPrimary,
+        surface: palette.surface,
+        onSurface: palette.textPrimary,
+        outline: palette.border,
+        error: palette.errorFg,
+      ),
+      textTheme: baseTheme.textTheme.apply(
+        bodyColor: palette.textPrimary,
+        displayColor: palette.textPrimary,
+      ),
+      extensions: [palette],
+    );
+
+    final scaffold = PopScope(
+      canPop: !_showTraining,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _showTraining) {
+          _trainingKey.currentState?.requestBack();
+        }
+      },
+      child: Scaffold(
+        backgroundColor: palette.canvas,
+        body: SafeArea(
+          bottom: false,
+          child: Column(
+            children: [
+              if (isHC)
+                Semantics(
+                  liveRegion: true,
+                  child: Container(
+                    width: double.infinity,
+                    color: palette.heroSurface,
+                    padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 16),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(Icons.contrast_rounded, size: 15, color: palette.onHero),
+                        const SizedBox(width: 8),
+                        Flexible(
+                          child: Text(
+                            'Mode Kontras Tinggi Aktif',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: palette.onHero,
+                              fontWeight: FontWeight.w700,
+                              fontSize: 12,
+                              letterSpacing: 0.2,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ),
-              ),
                 Expanded(
                   child: LayoutBuilder(
                     builder: (context, constraints) {
@@ -1081,15 +1377,20 @@ class _MainScreenState extends State<MainScreen> {
                             width: double.infinity,
                             height: constraints.maxHeight,
                             child: AnimatedSwitcher(
-                              duration: const Duration(milliseconds: 180),
+                              duration: AppMotion.of(context, AppMotion.componentChange),
                               child: _showTraining
                                   ? InteractiveTrainingScreen(
+                                      key: _trainingKey,
                                       isConnected: _matrasConnected,
                                       matrasIp: _connectedMatrasIp,
                                       audioEnabled: _preferences['audio'] ?? true,
                                       vibrationEnabled: _preferences['vibration'] ?? true,
-                                      onBack: () =>
-                                          setState(() => _showTraining = false),
+                                      initialManualConfig: _pendingManualConfig,
+                                      onBack: () => setState(() {
+                                        _showTraining = false;
+                                        _activeScheduledId = null;
+                                        _pendingManualConfig = null;
+                                      }),
                                       onSessionFinished: _handleSessionCompleted,
                                     )
                                   : IndexedStack(
@@ -1103,8 +1404,11 @@ class _MainScreenState extends State<MainScreen> {
                                           connectedWifiName: _connectedWifiName,
                                           connectedMatrasIp: _connectedMatrasIp,
                                           onManageMat: _openDeviceConnectionSheet,
-                                          onStartTraining: () =>
-                                              setState(() => _showTraining = true),
+                                          onStartTraining: () => setState(() {
+                                            _activeScheduledId = null;
+                                            _pendingManualConfig = null;
+                                            _showTraining = true;
+                                          }),
                                           onShowHistory: () =>
                                               setState(() => _selectedTab = 1),
                                           recentSessions: _sessions.take(3).toList(),
@@ -1115,6 +1419,7 @@ class _MainScreenState extends State<MainScreen> {
                                           offset: _periodOffset,
                                           activeFilter: _activeHistoryFilter,
                                           sessions: _sessions,
+                                          isDemoMode: _isDemoMode,
                                           onFilterChanged: (filter) => setState(
                                             () => _activeHistoryFilter = filter,
                                           ),
@@ -1125,6 +1430,17 @@ class _MainScreenState extends State<MainScreen> {
                                           onOffsetChanged: (value) =>
                                               setState(() => _periodOffset = value),
                                           onSelectSession: _showSessionDetail,
+                                        ),
+                                        SchedulePage(
+                                          header: const BrandHeader(),
+                                          activeProgram: _activeProgram,
+                                          scheduledItems: _scheduledItems,
+                                          localToday: DateTime.now(),
+                                          isDemoInMemory: _isDemoMode,
+                                          onCreateProgram: _openCreateProgramDialog,
+                                          onAddActivity: _addScheduledActivity,
+                                          onStartScheduled: _startScheduledItem,
+                                          onReschedule: _rescheduleItem,
                                         ),
                                         SettingsPage(
                                           patientName: _patientName,
@@ -1181,23 +1497,27 @@ class _MainScreenState extends State<MainScreen> {
                   );
                 },
               ),
-      );
+      ),
+    );
+
+    final systemScaler = MediaQuery.textScalerOf(context);
+    final baseScale = systemScaler.scale(1.0);
+    // Preserve OS TextScaler (including nonlinear scaling) when app scale is 1.0,
+    // never shrink OS >=2.0x scaling, and cap combined scaling predictably at 2.0x.
+    final effectiveScaler = _fontScale == 1.0
+        ? systemScaler
+        : TextScaler.linear(
+            baseScale >= 2.0
+                ? baseScale
+                : (baseScale * _fontScale).clamp(1.0, 2.0),
+          );
 
     return MediaQuery(
-      data: MediaQuery.of(context).copyWith(
-        textScaler: TextScaler.linear(_fontScale),
+      data: MediaQuery.of(context).copyWith(textScaler: effectiveScaler),
+      child: Theme(
+        data: effectiveTheme,
+        child: scaffold,
       ),
-      child: isHC
-          ? ColorFiltered(
-              colorFilter: const ColorFilter.matrix(<double>[
-                1.35, 0, 0, 0, -25,
-                0, 1.35, 0, 0, -25,
-                0, 0, 1.35, 0, -25,
-                0, 0, 0, 1, 0,
-              ]),
-              child: scaffold,
-            )
-          : scaffold,
     );
   }
 }
@@ -1216,13 +1536,20 @@ class AppBottomNavigation extends StatelessWidget {
   final ValueChanged<int> onSelected;
 
   @override
-  Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-    decoration: const BoxDecoration(
-      color: Colors.white,
-      border: Border(top: BorderSide(color: AppColors.border, width: 1)),
-    ),
-    child: Row(
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    return Container(
+      padding: const EdgeInsets.fromLTRB(4, 8, 4, 12),
+      decoration: BoxDecoration(
+        color: palette.surface,
+        border: Border(
+          top: BorderSide(
+            color: palette.border,
+            width: palette.isHighContrast ? 1.5 : 1.0,
+          ),
+        ),
+      ),
+      child: Row(
       children: [
         Expanded(
           child: _NavTab(
@@ -1242,57 +1569,92 @@ class AppBottomNavigation extends StatelessWidget {
         ),
         Expanded(
           child: _NavTab(
-            label: 'Pengaturan',
-            icon: 'assets/figma/home_Settings.svg',
+            label: 'Jadwal',
+            materialIcon: Icons.calendar_month_rounded,
             active: selected == 2,
             onTap: () => onSelected(2),
+          ),
+        ),
+        Expanded(
+          child: _NavTab(
+            label: 'Pengaturan',
+            icon: 'assets/figma/home_Settings.svg',
+            active: selected == 3,
+            onTap: () => onSelected(3),
           ),
         ),
       ],
     ),
   );
+  }
 }
 
 class _NavTab extends StatelessWidget {
   const _NavTab({
     required this.label,
-    required this.icon,
+    this.icon,
+    this.materialIcon,
     required this.active,
     required this.onTap,
   });
 
   final String label;
-  final String icon;
+  final String? icon;
+  final IconData? materialIcon;
   final bool active;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    final color = active ? AppColors.green : AppColors.muted;
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(16),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 6),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            SvgPicture.asset(
-              icon,
-              width: 24,
-              height: 24,
-              colorFilter: ColorFilter.mode(color, BlendMode.srcIn),
-            ),
-            const SizedBox(height: 4),
-            Text(
-              label,
-              style: TextStyle(
-                color: color,
-                fontSize: 12,
-                fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+    final palette = AppPalette.of(context);
+    final color = active ? palette.primary : palette.textMuted;
+    return Semantics(
+      button: true,
+      selected: active,
+      label: label,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(16),
+        child: Container(
+          constraints: const BoxConstraints(minHeight: 52),
+          padding: const EdgeInsets.symmetric(horizontal: 1, vertical: 6),
+          decoration: (active && palette.isHighContrast)
+              ? BoxDecoration(
+                  color: palette.softGreen,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: palette.primary, width: 1.5),
+                )
+              : null,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              if (materialIcon != null)
+                Icon(materialIcon, size: 24, color: color)
+              else
+                SvgPicture.asset(
+                  icon!,
+                  width: 24,
+                  height: 24,
+                  colorFilter: ColorFilter.mode(color, BlendMode.srcIn),
+                ),
+              const SizedBox(height: 4),
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  softWrap: false,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    color: color,
+                    fontSize: 12,
+                    fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                  ),
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -1306,80 +1668,97 @@ class AppCard extends StatelessWidget {
   const AppCard({
     required this.child,
     this.padding = const EdgeInsets.all(18),
-    this.backgroundColor = Colors.white,
-    this.borderColor = AppColors.border,
+    this.backgroundColor,
+    this.borderColor,
     super.key,
   });
 
   final Widget child;
   final EdgeInsetsGeometry padding;
-  final Color backgroundColor;
-  final Color borderColor;
+  final Color? backgroundColor;
+  final Color? borderColor;
 
   @override
-  Widget build(BuildContext context) => Container(
-    padding: padding,
-    decoration: BoxDecoration(
-      color: backgroundColor,
-      borderRadius: BorderRadius.circular(20),
-      border: Border.all(color: borderColor),
-    ),
-    child: child,
-  );
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    return Material(
+      color: backgroundColor ?? palette.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(20),
+        side: BorderSide(
+          color: borderColor ?? palette.border,
+          width: palette.isHighContrast ? 1.5 : 1.0,
+        ),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Padding(
+        padding: padding,
+        child: child,
+      ),
+    );
+  }
 }
 
 class BrandHeader extends StatelessWidget {
   const BrandHeader({super.key});
 
   @override
-  Widget build(BuildContext context) => Row(
-    children: [
-      ClipRRect(
-        borderRadius: BorderRadius.circular(10),
-        child: Image.asset(
-          'assets/icon/app_icon.png',
-          width: 40,
-          height: 40,
-          fit: BoxFit.cover,
-        ),
-      ),
-      const SizedBox(width: 10),
-      const Expanded(
-        child: Text(
-          'Stepping Grid\nTrainer',
-          style: TextStyle(
-            color: AppColors.forest,
-            fontSize: 16,
-            height: 1.2,
-            fontWeight: FontWeight.w800,
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    return Row(
+      children: [
+        ClipRRect(
+          borderRadius: BorderRadius.circular(10),
+          child: Image.asset(
+            'assets/icon/app_icon.png',
+            width: 40,
+            height: 40,
+            fit: BoxFit.cover,
           ),
         ),
-      ),
-      Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-        decoration: BoxDecoration(
-          color: AppColors.softGreen,
-          borderRadius: BorderRadius.circular(100),
-          border: Border.all(color: AppColors.green.withValues(alpha: 0.3)),
-        ),
-        child: const Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.verified_rounded, size: 14, color: AppColors.green),
-            SizedBox(width: 4),
-            Text(
-              'v1.0 Produksi',
-              style: TextStyle(
-                color: AppColors.green,
-                fontSize: 12,
-                fontWeight: FontWeight.w700,
-              ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Text(
+            'Stepping Grid\nTrainer',
+            style: TextStyle(
+              color: palette.textPrimary,
+              fontSize: 16,
+              height: 1.2,
+              fontWeight: FontWeight.w800,
             ),
-          ],
+          ),
         ),
-      ),
-    ],
-  );
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          decoration: BoxDecoration(
+            color: palette.softGreen,
+            borderRadius: BorderRadius.circular(100),
+            border: Border.all(
+              color: palette.isHighContrast
+                  ? palette.primary
+                  : palette.primary.withValues(alpha: 0.3),
+              width: palette.isHighContrast ? 1.5 : 1.0,
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.verified_rounded, size: 14, color: palette.primary),
+              const SizedBox(width: 4),
+              Text(
+                'v1.2.0',
+                style: TextStyle(
+                  color: palette.primary,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
 }
 
 // ==============================================================================
@@ -1412,136 +1791,262 @@ class HomePage extends StatelessWidget {
   final ValueChanged<SessionRecord> onSelectSession;
 
   @override
-  Widget build(BuildContext context) => SingleChildScrollView(
-    padding: const EdgeInsets.fromLTRB(24, 16, 24, 24),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const BrandHeader(),
-        const SizedBox(height: 24),
-        Text(
-          _formatTodayIndonesian(),
-          style: const TextStyle(
-            color: AppColors.muted,
-            fontSize: 14,
-            fontWeight: FontWeight.w500,
-          ),
-        ),
-        const SizedBox(height: 4),
-        Text(
-          'Halo, $patientName!',
-          style: const TextStyle(
-            color: AppColors.forest,
-            fontSize: 32,
-            fontWeight: FontWeight.w800,
-            letterSpacing: -0.5,
-          ),
-        ),
-        const SizedBox(height: 2),
-        const Text(
-          'Selangkah lagi, bersama-sama.',
-          style: TextStyle(
-            color: AppColors.muted,
-            fontSize: 16,
-            height: 1.45,
-          ),
-        ),
-        const SizedBox(height: 20),
-
-        // BANNER STATUS MATRAS YANG REAKTIF (KLIK UNTUK BUKA PANDUAN KONEKSI)
-        InkWell(
-          onTap: onManageMat,
-          borderRadius: BorderRadius.circular(18),
-          child: Container(
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              color: connected ? AppColors.softGreen : AppColors.amberBg,
-              borderRadius: BorderRadius.circular(18),
-              border: Border.all(
-                color: connected
-                    ? AppColors.green.withValues(alpha: 0.3)
-                    : AppColors.amberBorder,
-                width: 1.5,
-              ),
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final isLargeText = MediaQuery.textScalerOf(context).scale(1.0) >= 1.3;
+    final bannerAccent = connected ? palette.primary : palette.warningFg;
+    final bannerBg = connected ? palette.softGreen : palette.warningBg;
+    final bannerBorder = connected
+        ? (palette.isHighContrast
+            ? palette.primary
+            : palette.primary.withValues(alpha: 0.3))
+        : palette.warningBorder;
+    final bannerHeading = connected
+        ? (isVirtualMode
+            ? 'Mode Simulasi Matras Aktif'
+            : 'Matras SGT-01 Terhubung')
+        : 'Matras Belum Terhubung';
+    final bannerSubtitle = connected
+        ? (isVirtualMode
+            ? 'Uji coba langsung di layar · Ketuk untuk ubah'
+            : (connectedMatrasIp != null && connectedMatrasIp!.isNotEmpty
+                ? '${connectedWifiName.isNotEmpty ? connectedWifiName : "Wi-Fi Sama"} ($connectedMatrasIp) · Siap'
+                : '${connectedWifiName.isNotEmpty ? connectedWifiName : "Wi-Fi Sama"} · Siap digunakan'))
+        : 'Sambungkan HP & Matras ke Wi-Fi apa saja yang sama';
+    final bannerPill = Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      decoration: BoxDecoration(
+        color: bannerAccent,
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            connected ? 'Siap' : 'Hubungkan',
+            maxLines: 1,
+            softWrap: false,
+            style: TextStyle(
+              color: palette.onPrimary,
+              fontSize: 12,
+              fontWeight: FontWeight.bold,
             ),
-            child: Row(
-              children: [
-                Container(
-                  width: 44,
-                  height: 44,
-                  decoration: BoxDecoration(
-                    color: connected ? Colors.white : const Color(0xFFFFEDD5),
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: Icon(
-                    connected ? Icons.wifi_rounded : Icons.wifi_off_rounded,
-                    color: connected ? AppColors.green : AppColors.amberText,
-                    size: 24,
-                  ),
+          ),
+          const SizedBox(width: 4),
+          Icon(
+            connected ? Icons.check : Icons.arrow_forward_ios_rounded,
+            color: palette.onPrimary,
+            size: 12,
+          ),
+        ],
+      ),
+    );
+
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(24, 16, 24, 24),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const BrandHeader(),
+          const SizedBox(height: 24),
+          Text(
+            _formatTodayIndonesian(),
+            style: TextStyle(
+              color: palette.textMuted,
+              fontSize: 14,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'Halo, $patientName!',
+            style: TextStyle(
+              color: palette.textPrimary,
+              fontSize: 32,
+              fontWeight: FontWeight.w800,
+              letterSpacing: -0.5,
+            ),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            'Selangkah lagi, bersama-sama.',
+            style: TextStyle(
+              color: palette.textMuted,
+              fontSize: 16,
+              height: 1.45,
+            ),
+          ),
+          const SizedBox(height: 20),
+
+          // BANNER STATUS MATRAS YANG REAKTIF (responsif agar tidak memutus kata)
+          InkWell(
+            onTap: onManageMat,
+            borderRadius: BorderRadius.circular(18),
+            child: Container(
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                color: bannerBg,
+                borderRadius: BorderRadius.circular(18),
+                border: Border.all(
+                  color: bannerBorder,
+                  width: 1.5,
                 ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(
+              ),
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final stackPill = isLargeText || constraints.maxWidth < 340;
+                  final infoRow = Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        connected
-                            ? (isVirtualMode
-                                ? 'Mode Simulasi Matras Aktif'
-                                : 'Matras SGT-01 Terhubung')
-                            : 'Matras Belum Terhubung',
-                        style: TextStyle(
+                      Container(
+                        width: 44,
+                        height: 44,
+                        decoration: BoxDecoration(
                           color: connected
-                              ? AppColors.forest
-                              : AppColors.amberText,
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
+                              ? palette.surface
+                              : (palette.isHighContrast
+                                  ? palette.surface
+                                  : const Color(0xFFFFEDD5)),
+                          borderRadius: BorderRadius.circular(12),
+                          border: palette.isHighContrast
+                              ? Border.all(color: bannerAccent, width: 1.2)
+                              : null,
+                        ),
+                        child: Icon(
+                          connected
+                              ? Icons.wifi_rounded
+                              : Icons.wifi_off_rounded,
+                          color: bannerAccent,
+                          size: 24,
                         ),
                       ),
-                      const SizedBox(height: 2),
-                      Text(
-                        connected
-                            ? (isVirtualMode
-                                ? 'Uji coba langsung di layar · Ketuk untuk ubah'
-                                : (connectedMatrasIp != null && connectedMatrasIp!.isNotEmpty
-                                    ? '${connectedWifiName.isNotEmpty ? connectedWifiName : "Wi-Fi Sama"} ($connectedMatrasIp) · Siap'
-                                    : '${connectedWifiName.isNotEmpty ? connectedWifiName : "Wi-Fi Sama"} · Siap digunakan'))
-                            : 'Sambungkan HP & Matras ke Wi-Fi apa saja yang sama',
-                        style: TextStyle(
-                          color: connected
-                              ? AppColors.muted
-                              : const Color(0xFF9A3412),
-                          fontSize: 13,
+                      const SizedBox(width: 14),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              bannerHeading,
+                              style: TextStyle(
+                                color: connected
+                                    ? palette.textPrimary
+                                    : palette.warningFg,
+                                fontSize: 16,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              bannerSubtitle,
+                              style: TextStyle(
+                                color: connected
+                                    ? palette.textMuted
+                                    : palette.warningFg,
+                                fontSize: 13,
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                     ],
+                  );
+                  if (stackPill) {
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        infoRow,
+                        const SizedBox(height: 12),
+                        Padding(
+                          padding: const EdgeInsets.only(left: 58),
+                          child: bannerPill,
+                        ),
+                      ],
+                    );
+                  }
+                  return Row(
+                    children: [
+                      Expanded(child: infoRow),
+                      const SizedBox(width: 12),
+                      bannerPill,
+                    ],
+                  );
+                },
+              ),
+            ),
+          ),
+
+          const SizedBox(height: 22),
+          InkWell(
+            onTap: onShowHistory,
+            borderRadius: BorderRadius.circular(22),
+            child: const DailySummaryCard(),
+          ),
+          const SizedBox(height: 22),
+          _RecommendationCard(onStart: onStartTraining),
+          const SizedBox(height: 22),
+          _WeeklyProgressCard(onShowHistory: onShowHistory),
+          const SizedBox(height: 22),
+          _RecentSessions(
+            sessions: recentSessions,
+            onShowHistory: onShowHistory,
+            onSelectSession: onSelectSession,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class DailySummaryCard extends StatelessWidget {
+  const DailySummaryCard({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    return AppCard(
+      padding: const EdgeInsets.all(22),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: double.infinity,
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                Text(
+                  'Hari ini',
+                  style: TextStyle(
+                    color: palette.textPrimary,
+                    fontSize: 21,
+                    fontWeight: FontWeight.w700,
                   ),
                 ),
                 Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                   decoration: BoxDecoration(
-                    color: connected ? AppColors.green : AppColors.amberText,
+                    color: palette.softGreen,
                     borderRadius: BorderRadius.circular(20),
+                    border: palette.isHighContrast
+                        ? Border.all(color: palette.primary, width: 1.2)
+                        : null,
                   ),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Text(
-                        connected ? 'Siap' : 'Hubungkan',
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 12,
-                          fontWeight: FontWeight.bold,
+                      Icon(Icons.check_circle, size: 14, color: palette.primary),
+                      const SizedBox(width: 5),
+                      Flexible(
+                        child: Text(
+                          'Data demo · 1 sesi',
+                          style: TextStyle(
+                            color: palette.primary,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                          ),
                         ),
-                      ),
-                      const SizedBox(width: 2),
-                      Icon(
-                        connected
-                            ? Icons.check
-                            : Icons.arrow_forward_ios_rounded,
-                        color: Colors.white,
-                        size: 12,
                       ),
                     ],
                   ),
@@ -1549,134 +2054,73 @@ class HomePage extends StatelessWidget {
               ],
             ),
           ),
-        ),
-
-        const SizedBox(height: 22),
-        InkWell(
-          onTap: onShowHistory,
-          borderRadius: BorderRadius.circular(22),
-          child: const DailySummaryCard(),
-        ),
-        const SizedBox(height: 22),
-        _RecommendationCard(onStart: onStartTraining),
-        const SizedBox(height: 22),
-        _WeeklyProgressCard(onShowHistory: onShowHistory),
-        const SizedBox(height: 22),
-        _RecentSessions(
-          sessions: recentSessions,
-          onShowHistory: onShowHistory,
-          onSelectSession: onSelectSession,
-        ),
-      ],
-    ),
-  );
-}
-
-class DailySummaryCard extends StatelessWidget {
-  const DailySummaryCard({super.key});
-
-  @override
-  Widget build(BuildContext context) => AppCard(
-    padding: const EdgeInsets.all(22),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            const Expanded(
-              child: Text(
-                'Hari ini',
-                style: TextStyle(
-                  color: AppColors.forest,
-                  fontSize: 21,
-                  fontWeight: FontWeight.w700,
+          const SizedBox(height: 20),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Expanded(
+                child: _MetricItem(
+                  icon: Icons.track_changes_rounded,
+                  value: '85%',
+                  label: 'Akurasi langkah',
+                  caption: 'Contoh data sesi',
                 ),
               ),
-            ),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-              decoration: BoxDecoration(
-                color: AppColors.softGreen,
-                borderRadius: BorderRadius.circular(20),
+              Container(width: 1, height: 90, color: palette.border),
+              const SizedBox(width: 16),
+              const Expanded(
+                child: _MetricItem(
+                  icon: Icons.timer_outlined,
+                  value: '1,8 dtk',
+                  label: 'Rata-rata reaksi',
+                  caption: 'Waktu respons langkah',
+                ),
               ),
-              child: const Row(
-                children: [
-                  Icon(Icons.check_circle, size: 14, color: AppColors.green),
-                  SizedBox(width: 5),
-                  Text(
-                    '1 sesi selesai',
-                    style: TextStyle(
-                      color: AppColors.green,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 20),
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Expanded(
-              child: _MetricItem(
-                icon: Icons.track_changes_rounded,
-                value: '85%',
-                label: 'Akurasi langkah',
-                caption: '+3 poin dari sesi lalu',
-              ),
-            ),
-            Container(width: 1, height: 90, color: AppColors.border),
-            const SizedBox(width: 16),
-            const Expanded(
-              child: _MetricItem(
-                icon: Icons.timer_outlined,
-                value: '1,8 dtk',
-                label: 'Rata-rata reaksi',
-                caption: 'Waktu respons langkah',
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 18),
-        const Divider(color: AppColors.border, height: 1),
-        const SizedBox(height: 14),
-        const Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Text(
-              'Target harian tercapai',
-              style: TextStyle(
-                color: AppColors.forest,
-                fontSize: 14,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-            Text(
-              '10 / 10 menit',
-              style: TextStyle(
-                color: AppColors.forest,
-                fontSize: 14,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        ClipRRect(
-          borderRadius: BorderRadius.circular(10),
-          child: const LinearProgressIndicator(
-            value: 1.0,
-            minHeight: 8,
-            backgroundColor: AppColors.border,
-            valueColor: AlwaysStoppedAnimation<Color>(AppColors.green),
+            ],
           ),
-        ),
-      ],
-    ),
-  );
+          const SizedBox(height: 18),
+          Divider(color: palette.border, height: 1),
+          const SizedBox(height: 14),
+          SizedBox(
+            width: double.infinity,
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              spacing: 8,
+              runSpacing: 4,
+              children: [
+                Text(
+                  'Target harian (contoh)',
+                  style: TextStyle(
+                    color: palette.textPrimary,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                Text(
+                  '10 / 10 menit',
+                  style: TextStyle(
+                    color: palette.textPrimary,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(10),
+            child: LinearProgressIndicator(
+              value: 1.0,
+              minHeight: 8,
+              backgroundColor: palette.border,
+              valueColor: AlwaysStoppedAnimation<Color>(palette.primary),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 class _MetricItem extends StatelessWidget {
@@ -1693,35 +2137,38 @@ class _MetricItem extends StatelessWidget {
   final String caption;
 
   @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: [
-      Icon(icon, color: AppColors.green, size: 22),
-      const SizedBox(height: 6),
-      Text(
-        value,
-        style: const TextStyle(
-          color: AppColors.forest,
-          fontSize: 28,
-          fontWeight: FontWeight.w800,
-          letterSpacing: -1,
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Icon(icon, color: palette.primary, size: 22),
+        const SizedBox(height: 6),
+        Text(
+          value,
+          style: TextStyle(
+            color: palette.textPrimary,
+            fontSize: 28,
+            fontWeight: FontWeight.w800,
+            letterSpacing: -1,
+          ),
         ),
-      ),
-      Text(
-        label,
-        style: const TextStyle(
-          color: AppColors.forest,
-          fontSize: 14,
-          fontWeight: FontWeight.w600,
+        Text(
+          label,
+          style: TextStyle(
+            color: palette.textPrimary,
+            fontSize: 14,
+            fontWeight: FontWeight.w600,
+          ),
         ),
-      ),
-      const SizedBox(height: 2),
-      Text(
-        caption,
-        style: const TextStyle(color: AppColors.muted, fontSize: 12),
-      ),
-    ],
-  );
+        const SizedBox(height: 2),
+        Text(
+          caption,
+          style: TextStyle(color: palette.textMuted, fontSize: 12),
+        ),
+      ],
+    );
+  }
 }
 
 class _RecommendationCard extends StatelessWidget {
@@ -1729,97 +2176,121 @@ class _RecommendationCard extends StatelessWidget {
   final VoidCallback onStart;
 
   @override
-  Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.all(22),
-    decoration: BoxDecoration(
-      gradient: const LinearGradient(
-        colors: [Color(0xFF134E4A), Color(0xFF0F766E)],
-        begin: Alignment.topLeft,
-        end: Alignment.bottomRight,
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    return Container(
+      padding: const EdgeInsets.all(22),
+      decoration: BoxDecoration(
+        color: palette.isHighContrast ? palette.heroSurface : null,
+        gradient: palette.isHighContrast
+            ? null
+            : const LinearGradient(
+                colors: [Color(0xFF134E4A), Color(0xFF0F766E)],
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+              ),
+        borderRadius: BorderRadius.circular(24),
+        border: palette.isHighContrast
+            ? Border.all(color: palette.textPrimary, width: 1.5)
+            : null,
       ),
-      borderRadius: BorderRadius.circular(24),
-    ),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-              decoration: BoxDecoration(
-                color: Colors.white.withValues(alpha: 0.15),
-                borderRadius: BorderRadius.circular(20),
-              ),
-              child: const Row(
-                children: [
-                  Icon(Icons.auto_awesome, color: AppColors.lime, size: 14),
-                  SizedBox(width: 4),
-                  Text(
-                    'Rekomendasi Terapi AI',
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: BoxDecoration(
+                  color: palette.onHero.withValues(alpha: 0.16),
+                  borderRadius: BorderRadius.circular(20),
+                  border: palette.isHighContrast
+                      ? Border.all(color: palette.heroAccent, width: 1)
+                      : null,
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.auto_awesome, color: palette.heroAccent, size: 14),
+                    const SizedBox(width: 4),
+                    Flexible(
+                      child: Text(
+                        'Rekomendasi Terapi AI',
+                        style: TextStyle(
+                          color: palette.onHero,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
                     ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Text(
+            'FSST 2x2 (Four Square Step)',
+            style: TextStyle(
+              color: palette.onHero,
+              fontSize: 22,
+              fontWeight: FontWeight.w800,
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            '40 langkah/menit · 10 menit latihan',
+            style: TextStyle(
+              color: palette.heroAccent,
+              fontSize: 14,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            'Melatih koordinasi langkah multi-arah dan pemindahan beban secara bertahap sesuai kenyamanan Anda.',
+            style: TextStyle(
+              color: palette.isHighContrast
+                  ? palette.onHero
+                  : const Color(0xFFE2E8F0),
+              fontSize: 13,
+              height: 1.4,
+            ),
+          ),
+          const SizedBox(height: 18),
+          SizedBox(
+            width: double.infinity,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 50),
+              child: FilledButton.icon(
+                onPressed: onStart,
+                icon: Icon(
+                  Icons.play_arrow_rounded,
+                  color: palette.onHeroAccent,
+                  size: 26,
+                ),
+                label: Text(
+                  'Mulai Latihan Sekarang',
+                  style: TextStyle(
+                    color: palette.onHeroAccent,
+                    fontSize: 16,
+                    fontWeight: FontWeight.w800,
                   ),
-                ],
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        const Text(
-          'FSST 2x2 (Four Square Step)',
-          style: TextStyle(
-            color: Colors.white,
-            fontSize: 22,
-            fontWeight: FontWeight.w800,
-          ),
-        ),
-        const SizedBox(height: 4),
-        const Text(
-          '40 langkah/menit · 10 menit latihan',
-          style: TextStyle(
-            color: AppColors.lime,
-            fontSize: 14,
-            fontWeight: FontWeight.w600,
-          ),
-        ),
-        const SizedBox(height: 8),
-        const Text(
-          'Melatih koordinasi langkah multi-arah dan pemindahan beban seimbang sesuai protokol klinis.',
-          style: TextStyle(color: Color(0xFFE2E8F0), fontSize: 13, height: 1.4),
-        ),
-        const SizedBox(height: 18),
-        SizedBox(
-          width: double.infinity,
-          height: 50,
-          child: FilledButton.icon(
-            onPressed: onStart,
-            icon: const Icon(
-              Icons.play_arrow_rounded,
-              color: AppColors.deepGreen,
-              size: 26,
-            ),
-            label: const Text(
-              'Mulai Latihan Sekarang',
-              style: TextStyle(
-                color: AppColors.deepGreen,
-                fontSize: 16,
-                fontWeight: FontWeight.w800,
-              ),
-            ),
-            style: FilledButton.styleFrom(
-              backgroundColor: AppColors.lime,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(25),
+                ),
+                style: FilledButton.styleFrom(
+                  backgroundColor: palette.heroAccent,
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(25),
+                  ),
+                ),
               ),
             ),
           ),
-        ),
-      ],
-    ),
-  );
+        ],
+      ),
+    );
+  }
 }
 
 class _WeeklyProgressCard extends StatelessWidget {
@@ -1827,51 +2298,74 @@ class _WeeklyProgressCard extends StatelessWidget {
   final VoidCallback onShowHistory;
 
   @override
-  Widget build(BuildContext context) => AppCard(
-    padding: const EdgeInsets.all(20),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            const Text(
-              'Perkembangan Minggu Ini',
-              style: TextStyle(
-                color: AppColors.forest,
-                fontSize: 18,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-            InkWell(
-              onTap: onShowHistory,
-              child: const Text(
-                'Detail >',
-                style: TextStyle(
-                  color: AppColors.green,
-                  fontSize: 14,
-                  fontWeight: FontWeight.bold,
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    return AppCard(
+      padding: const EdgeInsets.all(20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: double.infinity,
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 8,
+              runSpacing: 4,
+              children: [
+                Text(
+                  'Perkembangan Minggu Ini',
+                  style: TextStyle(
+                    color: palette.textPrimary,
+                    fontSize: 18,
+                    fontWeight: FontWeight.w700,
+                  ),
                 ),
-              ),
+                InkWell(
+                  onTap: onShowHistory,
+                  borderRadius: BorderRadius.circular(8),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+                    child: Text(
+                      'Detail >',
+                      style: TextStyle(
+                        color: palette.primary,
+                        fontSize: 14,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
             ),
-          ],
-        ),
-        const SizedBox(height: 16),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceAround,
-          children: const [
-            _DayCol(day: 'Sen', completed: true),
-            _DayCol(day: 'Sel', completed: true),
-            _DayCol(day: 'Rab', completed: true),
-            _DayCol(day: 'Kam', completed: false),
-            _DayCol(day: 'Jum', completed: true),
-            _DayCol(day: 'Sab', completed: true),
-            _DayCol(day: 'Min', completed: true, isToday: true),
-          ],
-        ),
-      ],
-    ),
-  );
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'Ilustrasi aktivitas mingguan (data demo lokal)',
+            style: TextStyle(color: palette.textMuted, fontSize: 12),
+          ),
+          const SizedBox(height: 14),
+          SizedBox(
+            width: double.infinity,
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              spacing: 6,
+              runSpacing: 10,
+              children: const [
+                _DayCol(day: 'Sen', completed: true),
+                _DayCol(day: 'Sel', completed: true),
+                _DayCol(day: 'Rab', completed: true),
+                _DayCol(day: 'Kam', completed: false),
+                _DayCol(day: 'Jum', completed: true),
+                _DayCol(day: 'Sab', completed: true),
+                _DayCol(day: 'Min', completed: true, isToday: true),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 class _DayCol extends StatelessWidget {
@@ -1886,40 +2380,50 @@ class _DayCol extends StatelessWidget {
   final bool isToday;
 
   @override
-  Widget build(BuildContext context) => Column(
-    children: [
-      Container(
-        width: 34,
-        height: 34,
-        decoration: BoxDecoration(
-          color: completed
-              ? AppColors.green
-              : (isToday ? AppColors.softGreen : const Color(0xFFF1F5F9)),
-          shape: BoxShape.circle,
-          border: isToday ? Border.all(color: AppColors.green, width: 2) : null,
-        ),
-        alignment: Alignment.center,
-        child: completed
-            ? const Icon(Icons.check, color: Colors.white, size: 18)
-            : Text(
-                isToday ? '•' : '',
-                style: const TextStyle(
-                  color: AppColors.green,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    return Semantics(
+      label: '$day: ${completed ? "selesai" : "belum selesai"}${isToday ? ", hari ini" : ""}',
+      child: Column(
+        children: [
+          Container(
+            width: 34,
+            height: 34,
+            decoration: BoxDecoration(
+              color: completed
+                  ? palette.primary
+                  : (isToday ? palette.softGreen : palette.soft),
+              shape: BoxShape.circle,
+              border: isToday
+                  ? Border.all(color: palette.primary, width: 2)
+                  : (palette.isHighContrast
+                      ? Border.all(color: palette.border, width: 1.5)
+                      : null),
+            ),
+            alignment: Alignment.center,
+            child: completed
+                ? Icon(Icons.check, color: palette.onPrimary, size: 18)
+                : Text(
+                    isToday ? '•' : '—',
+                    style: TextStyle(
+                      color: isToday ? palette.primary : palette.textMuted,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            day,
+            style: TextStyle(
+              color: isToday ? palette.primary : palette.textMuted,
+              fontSize: 12,
+              fontWeight: isToday ? FontWeight.bold : FontWeight.w500,
+            ),
+          ),
+        ],
       ),
-      const SizedBox(height: 6),
-      Text(
-        day,
-        style: TextStyle(
-          color: isToday ? AppColors.green : AppColors.muted,
-          fontSize: 12,
-          fontWeight: isToday ? FontWeight.bold : FontWeight.w500,
-        ),
-      ),
-    ],
-  );
+    );
+  }
 }
 
 class _RecentSessions extends StatelessWidget {
@@ -1934,116 +2438,132 @@ class _RecentSessions extends StatelessWidget {
   final ValueChanged<SessionRecord> onSelectSession;
 
   @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: [
-      Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          const Text(
-            'Latihan Terakhir',
-            style: TextStyle(
-              color: AppColors.forest,
-              fontSize: 20,
-              fontWeight: FontWeight.w800,
-            ),
-          ),
-          InkWell(
-            onTap: onShowHistory,
-            child: const Text(
-              'Semua >',
-              style: TextStyle(
-                color: AppColors.green,
-                fontSize: 14,
-                fontWeight: FontWeight.w700,
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(
+          width: double.infinity,
+          child: Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 8,
+            runSpacing: 4,
+            children: [
+              Text(
+                'Latihan Terakhir',
+                style: TextStyle(
+                  color: palette.textPrimary,
+                  fontSize: 20,
+                  fontWeight: FontWeight.w800,
+                ),
               ),
-            ),
-          ),
-        ],
-      ),
-      const SizedBox(height: 12),
-      ...sessions.map(
-        (s) => Padding(
-          padding: const EdgeInsets.only(bottom: 10),
-          child: InkWell(
-            onTap: () => onSelectSession(s),
-            borderRadius: BorderRadius.circular(16),
-            child: AppCard(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-              child: Row(
-                children: [
-                  Container(
-                    width: 44,
-                    height: 44,
-                    decoration: BoxDecoration(
-                      color: AppColors.softGreen,
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    alignment: Alignment.center,
-                    child: const Icon(
-                      Icons.directions_walk_rounded,
-                      color: AppColors.green,
-                      size: 24,
+              InkWell(
+                onTap: onShowHistory,
+                borderRadius: BorderRadius.circular(8),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+                  child: Text(
+                    'Semua >',
+                    style: TextStyle(
+                      color: palette.primary,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
                     ),
                   ),
-                  const SizedBox(width: 14),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        ...sessions.map(
+          (s) => Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: InkWell(
+              onTap: () => onSelectSession(s),
+              borderRadius: BorderRadius.circular(16),
+              child: AppCard(
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 44,
+                      height: 44,
+                      decoration: BoxDecoration(
+                        color: palette.softGreen,
+                        borderRadius: BorderRadius.circular(12),
+                        border: palette.isHighContrast
+                            ? Border.all(color: palette.primary, width: 1.2)
+                            : null,
+                      ),
+                      alignment: Alignment.center,
+                      child: Icon(
+                        Icons.directions_walk_rounded,
+                        color: palette.primary,
+                        size: 24,
+                      ),
+                    ),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            s.modeName,
+                            style: TextStyle(
+                              color: palette.textPrimary,
+                              fontSize: 15,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '${s.dateText} · ${s.totalSteps} langkah',
+                            style: TextStyle(
+                              color: palette.textMuted,
+                              fontSize: 13,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.end,
                       children: [
                         Text(
-                          s.modeName,
-                          style: const TextStyle(
-                            color: AppColors.forest,
-                            fontSize: 15,
-                            fontWeight: FontWeight.w700,
+                          '${s.accuracyPercent}%',
+                          style: TextStyle(
+                            color: palette.primary,
+                            fontSize: 18,
+                            fontWeight: FontWeight.w800,
                           ),
                         ),
-                        const SizedBox(height: 2),
                         Text(
-                          '${s.dateText} · ${s.totalSteps} langkah',
-                          style: const TextStyle(
-                            color: AppColors.muted,
-                            fontSize: 13,
+                          '${s.avgReactionSeconds.toStringAsFixed(1).replaceAll('.', ',')} dtk',
+                          style: TextStyle(
+                            color: palette.textMuted,
+                            fontSize: 12,
                           ),
                         ),
                       ],
                     ),
-                  ),
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.end,
-                    children: [
-                      Text(
-                        '${s.accuracyPercent}%',
-                        style: const TextStyle(
-                          color: AppColors.green,
-                          fontSize: 18,
-                          fontWeight: FontWeight.w800,
-                        ),
-                      ),
-                      Text(
-                        '${s.avgReactionSeconds}s',
-                        style: const TextStyle(
-                          color: AppColors.muted,
-                          fontSize: 12,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(width: 8),
-                  const Icon(
-                    Icons.chevron_right,
-                    color: AppColors.muted,
-                    size: 20,
-                  ),
-                ],
+                    const SizedBox(width: 8),
+                    Icon(
+                      Icons.chevron_right,
+                      color: palette.textMuted,
+                      size: 20,
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
         ),
-      ),
-    ],
-  );
+      ],
+    );
+  }
 }
 
 // ==============================================================================
@@ -2055,6 +2575,7 @@ class HistoryPage extends StatelessWidget {
     required this.offset,
     required this.activeFilter,
     required this.sessions,
+    this.isDemoMode = false,
     required this.onFilterChanged,
     required this.onPeriodChanged,
     required this.onOffsetChanged,
@@ -2066,6 +2587,7 @@ class HistoryPage extends StatelessWidget {
   final int offset;
   final String activeFilter;
   final List<SessionRecord> sessions;
+  final bool isDemoMode;
   final ValueChanged<String> onFilterChanged;
   final ValueChanged<int> onPeriodChanged;
   final ValueChanged<int> onOffsetChanged;
@@ -2073,6 +2595,7 @@ class HistoryPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
     final filteredList = activeFilter == 'Semua'
         ? sessions
         : sessions.where((s) => s.modeName.contains(activeFilter)).toList();
@@ -2084,28 +2607,59 @@ class HistoryPage extends StatelessWidget {
         children: [
           const BrandHeader(),
           const SizedBox(height: 24),
-          const Text(
+          Text(
             'Riwayat Latihan',
             style: TextStyle(
-              color: AppColors.forest,
+              color: palette.textPrimary,
               fontSize: 32,
               fontWeight: FontWeight.w800,
               letterSpacing: -0.5,
             ),
           ),
           const SizedBox(height: 4),
-          const Text(
+          Text(
             'Rekam jejak latihan motorik dan keseimbangan Anda.',
-            style: TextStyle(color: AppColors.muted, fontSize: 15),
+            style: TextStyle(color: palette.textMuted, fontSize: 15),
           ),
-          const SizedBox(height: 20),
+          const SizedBox(height: 12),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: palette.warningBg,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: palette.warningBorder),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.info_outline_rounded, size: 16, color: palette.warningFg),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    isDemoMode
+                        ? 'Mode demo lokal — menampilkan data contoh (belum tersinkronisasi ke cloud).'
+                        : 'Mode cloud aktif — autentikasi & pengambilan riwayat Supabase belum terintegrasi di aplikasi ini.',
+                    style: TextStyle(
+                      color: palette.warningFg,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
 
           // Pilihan Periode
           Container(
             padding: const EdgeInsets.all(4),
             decoration: BoxDecoration(
-              color: const Color(0xFFE2E8F0),
+              color: palette.soft,
               borderRadius: BorderRadius.circular(14),
+              border: palette.isHighContrast
+                  ? Border.all(color: palette.border, width: 1.5)
+                  : null,
             ),
             child: Row(
               children: [
@@ -2135,36 +2689,45 @@ class HistoryPage extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    const Text(
-                      'Ringkasan Periode',
-                      style: TextStyle(
-                        color: AppColors.forest,
-                        fontSize: 18,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 4,
-                      ),
-                      decoration: BoxDecoration(
-                        color: AppColors.softGreen,
-                        borderRadius: BorderRadius.circular(20),
-                      ),
-                      child: Text(
-                        '${filteredList.length} sesi',
-                        style: const TextStyle(
-                          color: AppColors.green,
-                          fontSize: 12,
-                          fontWeight: FontWeight.bold,
+                SizedBox(
+                  width: double.infinity,
+                  child: Wrap(
+                    alignment: WrapAlignment.spaceBetween,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      Text(
+                        'Ringkasan Periode',
+                        style: TextStyle(
+                          color: palette.textPrimary,
+                          fontSize: 18,
+                          fontWeight: FontWeight.w700,
                         ),
                       ),
-                    ),
-                  ],
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: palette.softGreen,
+                          borderRadius: BorderRadius.circular(20),
+                          border: palette.isHighContrast
+                              ? Border.all(color: palette.primary, width: 1.2)
+                              : null,
+                        ),
+                        child: Text(
+                          '${filteredList.length} sesi',
+                          style: TextStyle(
+                            color: palette.primary,
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
                 const SizedBox(height: 16),
                 Row(
@@ -2176,7 +2739,7 @@ class HistoryPage extends StatelessWidget {
                             '${filteredList.fold(0, (acc, s) => acc + s.totalSteps)}',
                       ),
                     ),
-                    Container(width: 1, height: 40, color: AppColors.border),
+                    Container(width: 1, height: 40, color: palette.border),
                     Expanded(
                       child: _SummaryStat(
                         label: 'Rata-rata Akurasi',
@@ -2190,58 +2753,71 @@ class HistoryPage extends StatelessWidget {
               ],
             ),
           ),
-          const SizedBox(height: 20),
+          const SizedBox(height: 16),
 
-          // Filter Mode Chips
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: [
-                _FilterChip(
-                  label: 'Semua',
-                  active: activeFilter == 'Semua',
-                  onTap: () => onFilterChanged('Semua'),
-                ),
-                const SizedBox(width: 8),
-                _FilterChip(
-                  label: 'FSST 2x2',
-                  active: activeFilter == 'FSST',
-                  onTap: () => onFilterChanged('FSST'),
-                ),
-                const SizedBox(width: 8),
-                _FilterChip(
-                  label: 'Lateral 1x4',
-                  active: activeFilter == 'Lateral',
-                  onTap: () => onFilterChanged('Lateral'),
-                ),
-                const SizedBox(width: 8),
-                _FilterChip(
-                  label: 'Reactive T',
-                  active: activeFilter == 'Reactive',
-                  onTap: () => onFilterChanged('Reactive'),
-                ),
-              ],
-            ),
+          // Data Visualization: Honest interactive trend chart (shared geometry, stable id selection)
+          HistoryTrendChart(
+            points: filteredList.reversed
+                .map(
+                  (s) => TrendPoint(
+                    id: s.id,
+                    label: s.dateText,
+                    modeName: s.modeName,
+                    accuracyPercent: s.accuracyPercent.toDouble(),
+                    reactionSeconds: s.avgReactionSeconds,
+                  ),
+                )
+                .toList(),
+          ),
+          const SizedBox(height: 16),
+
+          // UX-03 Fix: Wrapped filter chips so all modes stay discoverable on narrow screens
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              _FilterChip(
+                label: 'Semua',
+                active: activeFilter == 'Semua',
+                onTap: () => onFilterChanged('Semua'),
+              ),
+              _FilterChip(
+                label: 'FSST 2×2',
+                active: activeFilter == 'FSST',
+                onTap: () => onFilterChanged('FSST'),
+              ),
+              _FilterChip(
+                label: 'Lateral 1×4',
+                active: activeFilter == 'Lateral',
+                onTap: () => onFilterChanged('Lateral'),
+              ),
+              _FilterChip(
+                label: 'Reactive T',
+                active: activeFilter == 'Reactive',
+                onTap: () => onFilterChanged('Reactive'),
+              ),
+            ],
           ),
           const SizedBox(height: 16),
 
           // Daftar Sesi
           if (filteredList.isEmpty)
-            const AppCard(
+            AppCard(
               child: Center(
                 child: Padding(
-                  padding: EdgeInsets.all(24),
+                  padding: const EdgeInsets.all(24),
                   child: Column(
                     children: [
                       Icon(
                         Icons.history_rounded,
                         size: 40,
-                        color: AppColors.muted,
+                        color: palette.textMuted,
                       ),
-                      SizedBox(height: 10),
+                      const SizedBox(height: 10),
                       Text(
                         'Belum ada riwayat pada kategori ini',
-                        style: TextStyle(color: AppColors.muted, fontSize: 14),
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: palette.textMuted, fontSize: 14),
                       ),
                     ],
                   ),
@@ -2260,104 +2836,124 @@ class HistoryPage extends StatelessWidget {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Row(
-                              children: [
-                                Container(
-                                  padding: const EdgeInsets.all(8),
-                                  decoration: BoxDecoration(
-                                    color: AppColors.softGreen,
-                                    borderRadius: BorderRadius.circular(10),
-                                  ),
-                                  child: const Icon(
-                                    Icons.directions_walk_rounded,
-                                    color: AppColors.green,
-                                    size: 20,
-                                  ),
-                                ),
-                                const SizedBox(width: 10),
-                                Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      s.modeName,
-                                      style: const TextStyle(
-                                        color: AppColors.forest,
-                                        fontSize: 16,
-                                        fontWeight: FontWeight.w700,
-                                      ),
+                        SizedBox(
+                          width: double.infinity,
+                          child: Wrap(
+                            alignment: WrapAlignment.spaceBetween,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            spacing: 10,
+                            runSpacing: 8,
+                            children: [
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Container(
+                                    padding: const EdgeInsets.all(8),
+                                    decoration: BoxDecoration(
+                                      color: palette.softGreen,
+                                      borderRadius: BorderRadius.circular(10),
+                                      border: palette.isHighContrast
+                                          ? Border.all(color: palette.primary, width: 1.2)
+                                          : null,
                                     ),
-                                    Text(
-                                      s.dateText,
-                                      style: const TextStyle(
-                                        color: AppColors.muted,
-                                        fontSize: 13,
-                                      ),
+                                    child: Icon(
+                                      Icons.directions_walk_rounded,
+                                      color: palette.primary,
+                                      size: 20,
                                     ),
-                                  ],
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Flexible(
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          s.modeName,
+                                          style: TextStyle(
+                                            color: palette.textPrimary,
+                                            fontSize: 16,
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                        ),
+                                        Text(
+                                          s.dateText,
+                                          style: TextStyle(
+                                            color: palette.textMuted,
+                                            fontSize: 13,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 4,
                                 ),
-                              ],
-                            ),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 10,
-                                vertical: 4,
-                              ),
-                              decoration: BoxDecoration(
-                                color: AppColors.softGreen,
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                              child: Text(
-                                '${s.accuracyPercent}% Akurasi',
-                                style: const TextStyle(
-                                  color: AppColors.green,
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.bold,
+                                decoration: BoxDecoration(
+                                  color: palette.softGreen,
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: palette.isHighContrast
+                                      ? Border.all(color: palette.primary, width: 1.2)
+                                      : null,
+                                ),
+                                child: Text(
+                                  '${s.accuracyPercent}% Akurasi',
+                                  style: TextStyle(
+                                    color: palette.primary,
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.bold,
+                                  ),
                                 ),
                               ),
-                            ),
-                          ],
+                            ],
+                          ),
                         ),
                         const SizedBox(height: 12),
-                        const Divider(color: AppColors.border, height: 1),
+                        Divider(color: palette.border, height: 1),
                         const SizedBox(height: 10),
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
+                        SizedBox(
+                          width: double.infinity,
+                          child: Wrap(
+                            alignment: WrapAlignment.spaceBetween,
+                            spacing: 12,
+                            runSpacing: 6,
+                            children: [
                             Text(
                               'Langkah: ${s.totalSteps}',
-                              style: const TextStyle(
-                                color: AppColors.muted,
+                              style: TextStyle(
+                                color: palette.textMuted,
                                 fontSize: 13,
                               ),
                             ),
                             Text(
-                              'Reaksi: ${s.avgReactionSeconds}s',
-                              style: const TextStyle(
-                                color: AppColors.muted,
+                              'Reaksi: ${s.avgReactionSeconds.toStringAsFixed(1).replaceAll('.', ',')} dtk',
+                              style: TextStyle(
+                                color: palette.textMuted,
                                 fontSize: 13,
                               ),
                             ),
                             Text(
                               'Simetri: ${s.bilateralSymmetry}%',
-                              style: const TextStyle(
-                                color: AppColors.muted,
+                              style: TextStyle(
+                                color: palette.textMuted,
                                 fontSize: 13,
                               ),
                             ),
-                            const Text(
+                            Text(
                               'Detail ›',
                               style: TextStyle(
-                                color: AppColors.green,
+                                color: palette.primary,
                                 fontSize: 13,
                                 fontWeight: FontWeight.bold,
                               ),
                             ),
                           ],
                         ),
-                      ],
+                      ),
+                    ],
                     ),
                   ),
                 ),
@@ -2381,36 +2977,44 @@ class _PeriodTab extends StatelessWidget {
   final VoidCallback onTap;
 
   @override
-  Widget build(BuildContext context) => Expanded(
-    child: InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(10),
-      child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 8),
-        decoration: BoxDecoration(
-          color: active ? Colors.white : Colors.transparent,
-          borderRadius: BorderRadius.circular(10),
-          boxShadow: active
-              ? [
-                  BoxShadow(
-                    color: Colors.black.withValues(alpha: 0.05),
-                    blurRadius: 4,
-                  ),
-                ]
-              : null,
-        ),
-        alignment: Alignment.center,
-        child: Text(
-          label,
-          style: TextStyle(
-            color: active ? AppColors.forest : AppColors.muted,
-            fontSize: 13,
-            fontWeight: active ? FontWeight.bold : FontWeight.w500,
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    return Expanded(
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(10),
+        child: Container(
+          constraints: const BoxConstraints(minHeight: 40),
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
+          decoration: BoxDecoration(
+            color: active ? palette.surface : Colors.transparent,
+            borderRadius: BorderRadius.circular(10),
+            border: (active && palette.isHighContrast)
+                ? Border.all(color: palette.primary, width: 1.5)
+                : null,
+            boxShadow: active && !palette.isHighContrast
+                ? [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.05),
+                      blurRadius: 4,
+                    ),
+                  ]
+                : null,
+          ),
+          alignment: Alignment.center,
+          child: Text(
+            label,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              color: active ? palette.textPrimary : palette.textMuted,
+              fontSize: 13,
+              fontWeight: active ? FontWeight.bold : FontWeight.w500,
+            ),
           ),
         ),
       ),
-    ),
-  );
+    );
+  }
 }
 
 class _SummaryStat extends StatelessWidget {
@@ -2419,22 +3023,26 @@ class _SummaryStat extends StatelessWidget {
   final String val;
 
   @override
-  Widget build(BuildContext context) => Column(
-    children: [
-      Text(
-        val,
-        style: const TextStyle(
-          color: AppColors.forest,
-          fontSize: 22,
-          fontWeight: FontWeight.bold,
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    return Column(
+      children: [
+        Text(
+          val,
+          style: TextStyle(
+            color: palette.textPrimary,
+            fontSize: 22,
+            fontWeight: FontWeight.bold,
+          ),
         ),
-      ),
-      Text(
-        label,
-        style: const TextStyle(color: AppColors.muted, fontSize: 12),
-      ),
-    ],
-  );
+        Text(
+          label,
+          textAlign: TextAlign.center,
+          style: TextStyle(color: palette.textMuted, fontSize: 12),
+        ),
+      ],
+    );
+  }
 }
 
 class _FilterChip extends StatelessWidget {
@@ -2449,28 +3057,33 @@ class _FilterChip extends StatelessWidget {
   final VoidCallback onTap;
 
   @override
-  Widget build(BuildContext context) => InkWell(
-    onTap: onTap,
-    borderRadius: BorderRadius.circular(20),
-    child: Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-      decoration: BoxDecoration(
-        color: active ? AppColors.green : Colors.white,
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(
-          color: active ? AppColors.green : AppColors.border,
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(20),
+      child: Container(
+        constraints: const BoxConstraints(minHeight: 40),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+        decoration: BoxDecoration(
+          color: active ? palette.primary : palette.surface,
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(
+            color: active ? palette.primary : palette.border,
+            width: palette.isHighContrast ? 1.5 : 1.0,
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            color: active ? palette.onPrimary : palette.textPrimary,
+            fontSize: 13,
+            fontWeight: active ? FontWeight.bold : FontWeight.w500,
+          ),
         ),
       ),
-      child: Text(
-        label,
-        style: TextStyle(
-          color: active ? Colors.white : AppColors.forest,
-          fontSize: 13,
-          fontWeight: active ? FontWeight.bold : FontWeight.w500,
-        ),
-      ),
-    ),
-  );
+    );
+  }
 }
 
 // ==============================================================================
@@ -2519,112 +3132,53 @@ class SettingsPage extends StatelessWidget {
   final VoidCallback onSignOut;
 
   @override
-  Widget build(BuildContext context) => SingleChildScrollView(
-    padding: const EdgeInsets.fromLTRB(24, 16, 24, 24),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const BrandHeader(),
-        const SizedBox(height: 24),
-        const Text(
-          'Pengaturan',
-          style: TextStyle(
-            color: AppColors.forest,
-            fontSize: 32,
-            fontWeight: FontWeight.w800,
-            letterSpacing: -0.5,
-          ),
-        ),
-        const SizedBox(height: 4),
-        const Text(
-          'Atur preferensi latihan dan integrasi perangkat Anda.',
-          style: TextStyle(color: AppColors.muted, fontSize: 15),
-        ),
-        const SizedBox(height: 20),
-
-        // Profil Pasien Card
-        InkWell(
-          onTap: onEditProfile,
-          borderRadius: BorderRadius.circular(20),
-          child: AppCard(
-            padding: const EdgeInsets.all(18),
-            child: Row(
-              children: [
-                Container(
-                  width: 56,
-                  height: 56,
-                  decoration: BoxDecoration(
-                    color: AppColors.softGreen,
-                    borderRadius: BorderRadius.circular(16),
-                  ),
-                  child: const Icon(
-                    Icons.person_rounded,
-                    color: AppColors.green,
-                    size: 32,
-                  ),
-                ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        patientName,
-                        style: const TextStyle(
-                          color: AppColors.forest,
-                          fontSize: 18,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        patientCondition,
-                        style: const TextStyle(
-                          color: AppColors.muted,
-                          fontSize: 13,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                const Icon(
-                  Icons.edit_outlined,
-                  color: AppColors.green,
-                  size: 20,
-                ),
-              ],
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(24, 16, 24, 24),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const BrandHeader(),
+          const SizedBox(height: 24),
+          Text(
+            'Pengaturan',
+            style: TextStyle(
+              color: palette.textPrimary,
+              fontSize: 32,
+              fontWeight: FontWeight.w800,
+              letterSpacing: -0.5,
             ),
           ),
-        ),
-
-        const SizedBox(height: 24),
-        const Text(
-          'Matras IoT',
-          style: TextStyle(
-            color: AppColors.forest,
-            fontSize: 18,
-            fontWeight: FontWeight.w700,
+          const SizedBox(height: 4),
+          Text(
+            'Atur preferensi latihan dan integrasi perangkat Anda.',
+            style: TextStyle(color: palette.textMuted, fontSize: 15),
           ),
-        ),
-        const SizedBox(height: 10),
-        AppCard(
-          padding: const EdgeInsets.all(18),
-          child: Column(
-            children: [
-              Row(
+          const SizedBox(height: 20),
+
+          // Profil Pasien Card
+          InkWell(
+            onTap: onEditProfile,
+            borderRadius: BorderRadius.circular(20),
+            child: AppCard(
+              padding: const EdgeInsets.all(18),
+              child: Row(
                 children: [
                   Container(
-                    width: 44,
-                    height: 44,
+                    width: 56,
+                    height: 56,
                     decoration: BoxDecoration(
-                      color:
-                          connected ? AppColors.softGreen : AppColors.amberBg,
-                      borderRadius: BorderRadius.circular(12),
+                      color: palette.softGreen,
+                      borderRadius: BorderRadius.circular(16),
+                      border: palette.isHighContrast
+                          ? Border.all(color: palette.primary, width: 1.2)
+                          : null,
                     ),
                     child: Icon(
-                      connected ? Icons.wifi_rounded : Icons.wifi_off_rounded,
-                      color: connected ? AppColors.green : AppColors.amberText,
-                      size: 24,
+                      Icons.person_rounded,
+                      color: palette.primary,
+                      size: 32,
                     ),
                   ),
                   const SizedBox(width: 14),
@@ -2632,318 +3186,478 @@ class SettingsPage extends StatelessWidget {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Text(
-                          'Matras Stepping Grid (SGT-01)',
+                        Text(
+                          patientName,
                           style: TextStyle(
-                            color: AppColors.forest,
-                            fontSize: 16,
-                            fontWeight: FontWeight.w700,
+                            color: palette.textPrimary,
+                            fontSize: 18,
+                            fontWeight: FontWeight.bold,
                           ),
                         ),
+                        const SizedBox(height: 2),
                         Text(
-                          connected
-                              ? (isVirtualMode
-                                  ? 'Mode Uji Coba Virtual Aktif'
-                                  : 'Terhubung di ${connectedWifiName.isNotEmpty ? connectedWifiName : "Wi-Fi Sama"}')
-                              : 'Belum terhubung ke Wi-Fi yang sama',
+                          patientCondition,
                           style: TextStyle(
-                            color: connected
-                                ? AppColors.green
-                                : AppColors.amberText,
+                            color: palette.textMuted,
                             fontSize: 13,
-                            fontWeight: FontWeight.w500,
                           ),
                         ),
                       ],
                     ),
                   ),
-                ],
-              ),
-              const SizedBox(height: 14),
-              const Divider(color: AppColors.border, height: 1),
-              const SizedBox(height: 12),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: const [
-                  Text(
-                    'Firmware',
-                    style: TextStyle(color: AppColors.muted, fontSize: 13),
-                  ),
-                  Text(
-                    'v1.2.0 (Universal Wi-Fi ESP32)',
-                    style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+                  Icon(
+                    Icons.edit_outlined,
+                    color: palette.primary,
+                    size: 20,
                   ),
                 ],
-              ),
-              const SizedBox(height: 8),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  const Text(
-                    'Alamat IP Matras',
-                    style: TextStyle(color: AppColors.muted, fontSize: 13),
-                  ),
-                  Text(
-                    connectedMatrasIp != null && connectedMatrasIp!.isNotEmpty
-                        ? connectedMatrasIp!
-                        : 'Otomatis (Wi-Fi Sama)',
-                    style: const TextStyle(
-                      fontWeight: FontWeight.w600,
-                      fontSize: 13,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 16),
-              SizedBox(
-                width: double.infinity,
-                child: OutlinedButton.icon(
-                  onPressed: onManageMat,
-                  icon: const Icon(
-                    Icons.settings_input_antenna_rounded,
-                    size: 18,
-                  ),
-                  label: Text(
-                    connected
-                        ? 'Kelola Koneksi Wi-Fi'
-                        : 'Atur Koneksi Wi-Fi Matras',
-                  ),
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor: AppColors.green,
-                    side: const BorderSide(color: AppColors.green),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-
-        const SizedBox(height: 24),
-        const Text(
-          'Tampilan & Kenyamanan',
-          style: TextStyle(
-            color: AppColors.forest,
-            fontSize: 18,
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-        const SizedBox(height: 10),
-        AppCard(
-          padding: EdgeInsets.zero,
-          child: Column(
-            children: [
-              ListTile(
-                leading: const Icon(
-                  Icons.format_size_rounded,
-                  color: AppColors.green,
-                ),
-                title: const Text(
-                  'Ukuran Teks',
-                  style: TextStyle(fontWeight: FontWeight.w600),
-                ),
-                subtitle: const Text('Sesuaikan kenyamanan membaca lansia'),
-                trailing: Text(
-                  '$textSizeLabel ›',
-                  style: const TextStyle(
-                    color: AppColors.green,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-                onTap: onSelectTextSize,
-              ),
-              const Divider(color: AppColors.border, height: 1),
-              SwitchListTile(
-                secondary: const Icon(
-                  Icons.contrast_rounded,
-                  color: AppColors.green,
-                ),
-                title: const Text(
-                  'Kontras Tinggi',
-                  style: TextStyle(fontWeight: FontWeight.w600),
-                ),
-                subtitle: const Text('Pertajam kontras elemen visual layar'),
-                value: preferences['contrast'] ?? false,
-                activeColor: AppColors.green,
-                onChanged: (val) => onPreferenceChanged('contrast', val),
-              ),
-              const Divider(color: AppColors.border, height: 1),
-              ListTile(
-                leading: const Icon(
-                  Icons.alarm_rounded,
-                  color: AppColors.green,
-                ),
-                title: const Text(
-                  'Pengingat Latihan Harian',
-                  style: TextStyle(fontWeight: FontWeight.w600),
-                ),
-                subtitle: Text('Jadwal: $reminderTime'),
-                trailing: const Icon(
-                  Icons.chevron_right,
-                  color: AppColors.muted,
-                ),
-                onTap: onSetReminderTime,
-              ),
-            ],
-          ),
-        ),
-
-        const SizedBox(height: 24),
-        const Text(
-          'Umpan Balik Latihan',
-          style: TextStyle(
-            color: AppColors.forest,
-            fontSize: 18,
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-        const SizedBox(height: 10),
-        AppCard(
-          padding: EdgeInsets.zero,
-          child: Column(
-            children: [
-              SwitchListTile(
-                secondary: const Icon(
-                  Icons.volume_up_rounded,
-                  color: AppColors.green,
-                ),
-                title: const Text(
-                  'Suara Aba-aba (Audio Umpan Balik)',
-                  style: TextStyle(fontWeight: FontWeight.w600),
-                ),
-                subtitle: const Text('Bunyi nada saat injakan benar & selesai'),
-                value: preferences['audio'] ?? true,
-                activeColor: AppColors.green,
-                onChanged: (val) => onPreferenceChanged('audio', val),
-              ),
-              const Divider(color: AppColors.border, height: 1),
-              SwitchListTile(
-                secondary: const Icon(
-                  Icons.vibration_rounded,
-                  color: AppColors.green,
-                ),
-                title: const Text(
-                  'Getaran Perangkat HP (Haptic)',
-                  style: TextStyle(fontWeight: FontWeight.w600),
-                ),
-                subtitle: const Text('HP bergetar di tangan saat ubin diinjak & ditekan'),
-                value: preferences['vibration'] ?? true,
-                activeColor: AppColors.green,
-                onChanged: (val) => onPreferenceChanged('vibration', val),
-              ),
-              const Divider(color: AppColors.border, height: 1),
-              SwitchListTile(
-                secondary: const Icon(
-                  Icons.lightbulb_outline_rounded,
-                  color: AppColors.green,
-                ),
-                title: const Text(
-                  'Petunjuk Lampu LED Matras (74HC595)',
-                  style: TextStyle(fontWeight: FontWeight.w600),
-                ),
-                subtitle:
-                    const Text('Pola LED menyala pada ubin target matras fisik'),
-                value: preferences['led'] ?? true,
-                activeColor: AppColors.green,
-                onChanged: (val) => onPreferenceChanged('led', val),
-              ),
-            ],
-          ),
-        ),
-
-        const SizedBox(height: 24),
-        const Text(
-          'Informasi & Bantuan',
-          style: TextStyle(
-            color: AppColors.forest,
-            fontSize: 18,
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-        const SizedBox(height: 10),
-        AppCard(
-          padding: EdgeInsets.zero,
-          child: Column(
-            children: [
-              ListTile(
-                leading: const Icon(
-                  Icons.help_outline_rounded,
-                  color: AppColors.green,
-                ),
-                title: const Text(
-                  'Pusat Bantuan & Panduan Matras',
-                  style: TextStyle(fontWeight: FontWeight.w600),
-                ),
-                trailing: const Icon(
-                  Icons.chevron_right,
-                  color: AppColors.muted,
-                ),
-                onTap: onShowHelp,
-              ),
-              const Divider(color: AppColors.border, height: 1),
-              ListTile(
-                leading: const Icon(
-                  Icons.health_and_safety_rounded,
-                  color: AppColors.green,
-                ),
-                title: const Text(
-                  'Protokol Keamanan Rehabilitasi',
-                  style: TextStyle(fontWeight: FontWeight.w600),
-                ),
-                trailing: const Icon(
-                  Icons.chevron_right,
-                  color: AppColors.muted,
-                ),
-                onTap: onShowSafety,
-              ),
-              const Divider(color: AppColors.border, height: 1),
-              ListTile(
-                leading: const Icon(
-                  Icons.security_rounded,
-                  color: AppColors.green,
-                ),
-                title: const Text(
-                  'Keamanan Data Medis (Supabase)',
-                  style: TextStyle(fontWeight: FontWeight.w600),
-                ),
-                trailing: const Icon(
-                  Icons.chevron_right,
-                  color: AppColors.muted,
-                ),
-                onTap: onShowPrivacy,
-              ),
-            ],
-          ),
-        ),
-
-        const SizedBox(height: 24),
-        SizedBox(
-          width: double.infinity,
-          height: 48,
-          child: TextButton.icon(
-            onPressed: onSignOut,
-            icon: const Icon(Icons.logout_rounded, color: Colors.redAccent),
-            label: const Text(
-              'Keluar dari Akun',
-              style: TextStyle(
-                color: Colors.redAccent,
-                fontWeight: FontWeight.bold,
               ),
             ),
           ),
-        ),
-        const SizedBox(height: 12),
-        const Center(
-          child: Text(
-            'Stepping Grid Trainer · Versi 1.2.0 (Final)',
-            style: TextStyle(color: AppColors.muted, fontSize: 12),
+
+          const SizedBox(height: 24),
+          Text(
+            'Matras IoT',
+            style: TextStyle(
+              color: palette.textPrimary,
+              fontSize: 18,
+              fontWeight: FontWeight.w700,
+            ),
           ),
-        ),
-      ],
-    ),
-  );
+          const SizedBox(height: 10),
+          AppCard(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      width: 44,
+                      height: 44,
+                      decoration: BoxDecoration(
+                        color: connected ? palette.softGreen : palette.warningBg,
+                        borderRadius: BorderRadius.circular(12),
+                        border: palette.isHighContrast
+                            ? Border.all(
+                                color: connected
+                                    ? palette.primary
+                                    : palette.warningFg,
+                                width: 1.2,
+                              )
+                            : null,
+                      ),
+                      child: Icon(
+                        connected ? Icons.wifi_rounded : Icons.wifi_off_rounded,
+                        color: connected ? palette.primary : palette.warningFg,
+                        size: 24,
+                      ),
+                    ),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Matras Stepping Grid (SGT-01)',
+                            style: TextStyle(
+                              color: palette.textPrimary,
+                              fontSize: 16,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          Text(
+                            connected
+                                ? (isVirtualMode
+                                    ? 'Mode Uji Coba Virtual Aktif'
+                                    : 'Terhubung di ${connectedWifiName.isNotEmpty ? connectedWifiName : "Wi-Fi Sama"}')
+                                : 'Belum terhubung ke Wi-Fi yang sama',
+                            style: TextStyle(
+                              color: connected
+                                  ? palette.primary
+                                  : palette.warningFg,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                Divider(color: palette.border, height: 1),
+                const SizedBox(height: 12),
+                const _ResponsiveInfoRow(
+                  label: 'Firmware',
+                  value: 'v1.2.0 (Universal Wi-Fi ESP32)',
+                ),
+                const SizedBox(height: 10),
+                _ResponsiveInfoRow(
+                  label: 'Alamat IP Matras',
+                  value: connectedMatrasIp != null && connectedMatrasIp!.isNotEmpty
+                      ? connectedMatrasIp!
+                      : 'Otomatis (Wi-Fi Sama)',
+                ),
+                const SizedBox(height: 16),
+                SizedBox(
+                  width: double.infinity,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 48),
+                    child: OutlinedButton.icon(
+                      onPressed: onManageMat,
+                      icon: const Icon(
+                        Icons.settings_input_antenna_rounded,
+                        size: 18,
+                      ),
+                      label: Text(
+                        connected
+                            ? 'Kelola Koneksi Wi-Fi'
+                            : 'Atur Koneksi Wi-Fi Matras',
+                      ),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: palette.primary,
+                        side: BorderSide(
+                          color: palette.primary,
+                          width: palette.isHighContrast ? 1.5 : 1.0,
+                        ),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 24),
+          Text(
+            'Tampilan & Kenyamanan',
+            style: TextStyle(
+              color: palette.textPrimary,
+              fontSize: 18,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 10),
+          AppCard(
+            padding: EdgeInsets.zero,
+            child: Column(
+              children: [
+                ListTile(
+                  leading: Icon(
+                    Icons.format_size_rounded,
+                    color: palette.primary,
+                  ),
+                  title: Text(
+                    'Ukuran Teks',
+                    style: TextStyle(
+                      color: palette.textPrimary,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: Text(
+                    'Sesuaikan kenyamanan membaca · $textSizeLabel',
+                    style: TextStyle(color: palette.textMuted),
+                  ),
+                  trailing: Icon(
+                    Icons.chevron_right,
+                    color: palette.textMuted,
+                  ),
+                  onTap: onSelectTextSize,
+                ),
+                Divider(color: palette.border, height: 1),
+                SwitchListTile(
+                  secondary: Icon(
+                    Icons.contrast_rounded,
+                    color: palette.primary,
+                  ),
+                  title: Text(
+                    'Kontras Tinggi',
+                    style: TextStyle(
+                      color: palette.textPrimary,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: Text(
+                    'Pertajam kontras elemen visual layar',
+                    style: TextStyle(color: palette.textMuted),
+                  ),
+                  value: preferences['contrast'] ?? false,
+                  activeThumbColor: palette.primary,
+                  onChanged: (val) => onPreferenceChanged('contrast', val),
+                ),
+                Divider(color: palette.border, height: 1),
+                ListTile(
+                  leading: Icon(
+                    Icons.alarm_rounded,
+                    color: palette.primary,
+                  ),
+                  title: Text(
+                    'Pengingat Latihan Harian',
+                    style: TextStyle(
+                      color: palette.textPrimary,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: Text(
+                    'Jadwal: $reminderTime',
+                    style: TextStyle(color: palette.textMuted),
+                  ),
+                  trailing: Icon(
+                    Icons.chevron_right,
+                    color: palette.textMuted,
+                  ),
+                  onTap: onSetReminderTime,
+                ),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 24),
+          Text(
+            'Umpan Balik Latihan',
+            style: TextStyle(
+              color: palette.textPrimary,
+              fontSize: 18,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 10),
+          AppCard(
+            padding: EdgeInsets.zero,
+            child: Column(
+              children: [
+                SwitchListTile(
+                  secondary: Icon(
+                    Icons.volume_up_rounded,
+                    color: palette.primary,
+                  ),
+                  title: Text(
+                    'Suara Aba-aba (Audio Umpan Balik)',
+                    style: TextStyle(
+                      color: palette.textPrimary,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: Text(
+                    'Bunyi nada saat injakan benar & selesai',
+                    style: TextStyle(color: palette.textMuted),
+                  ),
+                  value: preferences['audio'] ?? true,
+                  activeThumbColor: palette.primary,
+                  onChanged: (val) => onPreferenceChanged('audio', val),
+                ),
+                Divider(color: palette.border, height: 1),
+                SwitchListTile(
+                  secondary: Icon(
+                    Icons.vibration_rounded,
+                    color: palette.primary,
+                  ),
+                  title: Text(
+                    'Getaran Perangkat HP (Haptic)',
+                    style: TextStyle(
+                      color: palette.textPrimary,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: Text(
+                    'HP bergetar di tangan saat ubin diinjak & ditekan',
+                    style: TextStyle(color: palette.textMuted),
+                  ),
+                  value: preferences['vibration'] ?? true,
+                  activeThumbColor: palette.primary,
+                  onChanged: (val) => onPreferenceChanged('vibration', val),
+                ),
+                Divider(color: palette.border, height: 1),
+                SwitchListTile(
+                  secondary: Icon(
+                    Icons.lightbulb_outline_rounded,
+                    color: palette.primary,
+                  ),
+                  title: Text(
+                    'Petunjuk Lampu LED Matras (74HC595)',
+                    style: TextStyle(
+                      color: palette.textPrimary,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: Text(
+                    'Pola LED menyala pada ubin target matras fisik',
+                    style: TextStyle(color: palette.textMuted),
+                  ),
+                  value: preferences['led'] ?? true,
+                  activeThumbColor: palette.primary,
+                  onChanged: (val) => onPreferenceChanged('led', val),
+                ),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 24),
+          Text(
+            'Informasi & Bantuan',
+            style: TextStyle(
+              color: palette.textPrimary,
+              fontSize: 18,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 10),
+          AppCard(
+            padding: EdgeInsets.zero,
+            child: Column(
+              children: [
+                ListTile(
+                  leading: Icon(
+                    Icons.help_outline_rounded,
+                    color: palette.primary,
+                  ),
+                  title: Text(
+                    'Pusat Bantuan & Panduan Matras',
+                    style: TextStyle(
+                      color: palette.textPrimary,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  trailing: Icon(
+                    Icons.chevron_right,
+                    color: palette.textMuted,
+                  ),
+                  onTap: onShowHelp,
+                ),
+                Divider(color: palette.border, height: 1),
+                ListTile(
+                  leading: Icon(
+                    Icons.health_and_safety_rounded,
+                    color: palette.primary,
+                  ),
+                  title: Text(
+                    'Protokol Keamanan Rehabilitasi',
+                    style: TextStyle(
+                      color: palette.textPrimary,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  trailing: Icon(
+                    Icons.chevron_right,
+                    color: palette.textMuted,
+                  ),
+                  onTap: onShowSafety,
+                ),
+                Divider(color: palette.border, height: 1),
+                ListTile(
+                  leading: Icon(
+                    Icons.security_rounded,
+                    color: palette.primary,
+                  ),
+                  title: Text(
+                    'Keamanan Data Medis (Supabase)',
+                    style: TextStyle(
+                      color: palette.textPrimary,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  trailing: Icon(
+                    Icons.chevron_right,
+                    color: palette.textMuted,
+                  ),
+                  onTap: onShowPrivacy,
+                ),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 24),
+          SizedBox(
+            width: double.infinity,
+            height: 48,
+            child: TextButton.icon(
+              onPressed: onSignOut,
+              icon: Icon(Icons.logout_rounded, color: palette.errorFg),
+              label: Text(
+                'Keluar dari Akun',
+                style: TextStyle(
+                  color: palette.errorFg,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Center(
+            child: Text(
+              'Stepping Grid Trainer · Versi 1.2.0 (Final)',
+              style: TextStyle(color: palette.textMuted, fontSize: 12),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ResponsiveInfoRow extends StatelessWidget {
+  const _ResponsiveInfoRow({required this.label, required this.value});
+
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final isLargeText = MediaQuery.textScalerOf(context).scale(1.0) >= 1.25;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final stack = isLargeText || constraints.maxWidth < 300;
+        if (stack) {
+          return SizedBox(
+            width: double.infinity,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  label,
+                  style: TextStyle(color: palette.textMuted, fontSize: 13),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  value,
+                  style: TextStyle(
+                    color: palette.textPrimary,
+                    fontWeight: FontWeight.w600,
+                    fontSize: 13,
+                  ),
+                ),
+              ],
+            ),
+          );
+        }
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              label,
+              style: TextStyle(color: palette.textMuted, fontSize: 13),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                value,
+                textAlign: TextAlign.end,
+                style: TextStyle(
+                  color: palette.textPrimary,
+                  fontWeight: FontWeight.w600,
+                  fontSize: 13,
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
 }
 
 // ==============================================================================
@@ -3503,6 +4217,7 @@ class InteractiveTrainingScreen extends StatefulWidget {
     this.matrasIp,
     this.audioEnabled = true,
     this.vibrationEnabled = true,
+    this.initialManualConfig,
     required this.onBack,
     required this.onSessionFinished,
     super.key,
@@ -3512,6 +4227,7 @@ class InteractiveTrainingScreen extends StatefulWidget {
   final String? matrasIp;
   final bool audioEnabled;
   final bool vibrationEnabled;
+  final ManualTrainingConfig? initialManualConfig;
   final VoidCallback onBack;
   final ValueChanged<SessionRecord> onSessionFinished;
 
@@ -3537,9 +4253,10 @@ class _InteractiveTrainingScreenState extends State<InteractiveTrainingScreen>
   // Reactive Mode specific
   bool _isWaitingForHome = true;
   int _reactiveRound = 0;
-  final int _maxReactiveRounds = 5;
+  int _maxReactiveRounds = 5;
   DateTime? _roundStartTime;
   double _totalReactionSeconds = 0.0;
+  ManualTrainingConfig? _manualConfig;
 
   final List<int> _fsstSequence = [1, 2, 4, 3, 1];
   final List<int> _lateralSequence = [1, 2, 3, 4, 3, 2, 1];
@@ -3547,6 +4264,7 @@ class _InteractiveTrainingScreenState extends State<InteractiveTrainingScreen>
   // Animasi Panduan Langkah (Demo) & Pulsing Glow
   late AnimationController _pulseController;
   late Animation<double> _pulseScale;
+  bool _isSessionFinished = false;
   bool _isDemoActive = false;
   int _demoStepIndex = 0;
   Timer? _demoTimer;
@@ -3556,13 +4274,122 @@ class _InteractiveTrainingScreenState extends State<InteractiveTrainingScreen>
   @override
   void initState() {
     super.initState();
+    _manualConfig = widget.initialManualConfig;
+    if (_manualConfig != null) {
+      _selectedModeIndex = _manualConfig!.isReactive
+          ? 2
+          : (_manualConfig!.layoutId == 2 ? 1 : 0);
+      _totalSteps = _manualConfig!.totalTargets;
+      if (_selectedModeIndex == 2) {
+        _maxReactiveRounds = _manualConfig!.repetitions;
+      }
+    }
     _pulseController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 750),
-    )..repeat(reverse: true);
+    );
     _pulseScale = Tween<double>(begin: 0.95, end: 1.05).animate(
       CurvedAnimation(parent: _pulseController, curve: Curves.easeInOut),
     );
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _pulseController.stop();
+      _pulseController.value = 0.5;
+    } else if (!_pulseController.isAnimating) {
+      _pulseController.repeat(reverse: true);
+    }
+  }
+
+  /// Shared back handler for both in-app Back arrow and Android system Back (PopScope).
+  Future<void> requestBack() async {
+    if (!_isRunning) {
+      widget.onBack();
+      return;
+    }
+    final action = await showDialog<String>(
+      context: context,
+      barrierDismissible: true,
+      builder: (ctx) {
+        final palette = AppPalette.of(ctx);
+        return AlertDialog(
+          title: const Text('Keluar dari sesi latihan?'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                'Sesi masih berjalan. Pilih tindakan yang diinginkan:',
+                style: TextStyle(color: palette.textMuted, fontSize: 14, height: 1.4),
+              ),
+              const SizedBox(height: 16),
+              ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 48),
+                child: FilledButton.icon(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: palette.primary,
+                    foregroundColor: palette.onPrimary,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                  ),
+                  onPressed: () => Navigator.pop(ctx, 'continue'),
+                  icon: const Icon(Icons.play_arrow_rounded, size: 20),
+                  label: const Text('Lanjutkan Latihan', style: TextStyle(fontWeight: FontWeight.w700)),
+                ),
+              ),
+              const SizedBox(height: 10),
+              ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 48),
+                child: OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: palette.primary,
+                    side: BorderSide(color: palette.primary, width: palette.isHighContrast ? 1.5 : 1.0),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                  ),
+                  onPressed: () => Navigator.pop(ctx, 'finish'),
+                  icon: const Icon(Icons.check_circle_outline_rounded, size: 18),
+                  label: const Text('Selesaikan & Simpan', style: TextStyle(fontWeight: FontWeight.w700)),
+                ),
+              ),
+              const SizedBox(height: 6),
+              ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 48),
+                child: TextButton.icon(
+                  style: TextButton.styleFrom(
+                    foregroundColor: palette.errorFg,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                  ),
+                  onPressed: () => Navigator.pop(ctx, 'abort'),
+                  icon: const Icon(Icons.close_rounded, size: 18),
+                  label: const Text('Batalkan & Keluar', style: TextStyle(fontWeight: FontWeight.w700)),
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'Membatalkan tidak menandai sesi sebagai selesai.',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: palette.textMuted, fontSize: 12),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+    if (!mounted) return;
+    if (action == 'abort') {
+      _stopwatch.stop();
+      _timer?.cancel();
+      _hwPollTimer?.cancel();
+      if (widget.matrasIp != null && widget.matrasIp!.isNotEmpty) {
+        MatrasDiscoveryService.sendCommandToMatras(widget.matrasIp!, '/stop');
+      }
+      setState(() => _isRunning = false);
+      widget.onBack();
+    } else if (action == 'finish') {
+      _finishTraining();
+    }
   }
 
   @override
@@ -3710,6 +4537,7 @@ class _InteractiveTrainingScreenState extends State<InteractiveTrainingScreen>
     }
     setState(() {
       _isRunning = true;
+      _isSessionFinished = false;
       _currentStep = 0;
       _correctHits = 0;
       _wrongHits = 0;
@@ -3719,12 +4547,13 @@ class _InteractiveTrainingScreenState extends State<InteractiveTrainingScreen>
       _isWaitingForHome = true;
 
       if (_selectedModeIndex == 0) {
-        _totalSteps = _fsstSequence.length;
+        _totalSteps = _manualConfig?.totalTargets ?? _fsstSequence.length;
         _targetTile = _fsstSequence[0];
       } else if (_selectedModeIndex == 1) {
-        _totalSteps = _lateralSequence.length;
+        _totalSteps = _manualConfig?.totalTargets ?? _lateralSequence.length;
         _targetTile = _lateralSequence[0];
       } else {
+        _maxReactiveRounds = _manualConfig?.repetitions ?? 5;
         _totalSteps = _maxReactiveRounds;
         _targetTile = 1; // Standby di Ubin 1
       }
@@ -3761,16 +4590,15 @@ class _InteractiveTrainingScreenState extends State<InteractiveTrainingScreen>
         DeviceService.playAudioFeedback(enabled: widget.audioEnabled);
         _correctHits++;
         final nextStep = _currentStep + 1;
-        if ((_selectedModeIndex == 0 && nextStep >= _fsstSequence.length) ||
-            (_selectedModeIndex == 1 && nextStep >= _lateralSequence.length)) {
+        if (nextStep >= _totalSteps) {
           DeviceService.vibrate(durationMs: 350, enabled: widget.vibrationEnabled);
           _finishTraining();
         } else {
           setState(() {
             _currentStep = nextStep;
             _targetTile = _selectedModeIndex == 0
-                ? _fsstSequence[_currentStep]
-                : _lateralSequence[_currentStep];
+                ? _fsstSequence[_currentStep % _fsstSequence.length]
+                : _lateralSequence[_currentStep % _lateralSequence.length];
           });
         }
       } else {
@@ -3820,6 +4648,8 @@ class _InteractiveTrainingScreenState extends State<InteractiveTrainingScreen>
   }
 
   void _finishTraining({bool fromHardware = false}) {
+    if (_isSessionFinished) return;
+    _isSessionFinished = true;
     _stopwatch.stop();
     _timer?.cancel();
     _hwPollTimer?.cancel();
@@ -3988,28 +4818,32 @@ class _InteractiveTrainingScreenState extends State<InteractiveTrainingScreen>
           Row(
             children: [
               IconButton(
-                onPressed: widget.onBack,
-                icon: const Icon(
+                tooltip: 'Kembali',
+                onPressed: requestBack,
+                icon: Icon(
                   Icons.arrow_back_rounded,
-                  color: AppColors.forest,
+                  color: AppPalette.of(context).textPrimary,
                 ),
               ),
               const SizedBox(width: 6),
-              const Text(
-                'Latihan Matras',
-                style: TextStyle(
-                  color: AppColors.forest,
-                  fontSize: 24,
-                  fontWeight: FontWeight.w800,
+              Expanded(
+                child: Text(
+                  'Latihan Matras',
+                  style: TextStyle(
+                    color: AppPalette.of(context).textPrimary,
+                    fontSize: 24,
+                    fontWeight: FontWeight.w800,
+                  ),
                 ),
               ),
             ],
           ),
           const SizedBox(height: 16),
 
-          // Pilihan Mode Latihan dengan Animasi Seleksi
+          // Pilihan Mode Latihan dengan Animasi Seleksi (AppPalette + AppMotion)
           Row(
             children: List.generate(3, (index) {
+              final palette = AppPalette.of(context);
               final active = _selectedModeIndex == index;
               return Expanded(
                 child: Padding(
@@ -4018,19 +4852,21 @@ class _InteractiveTrainingScreenState extends State<InteractiveTrainingScreen>
                     onTap: _isRunning ? null : () => _onSelectMode(index),
                     borderRadius: BorderRadius.circular(12),
                     child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 220),
-                      padding: const EdgeInsets.symmetric(vertical: 10),
+                      duration: AppMotion.of(context, AppMotion.navigation),
+                      curve: AppMotion.easeOut,
+                      constraints: const BoxConstraints(minHeight: 44),
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
                       decoration: BoxDecoration(
-                        color: active ? AppColors.green : Colors.white,
+                        color: active ? palette.primary : palette.surface,
                         borderRadius: BorderRadius.circular(12),
                         border: Border.all(
-                          color: active ? AppColors.green : AppColors.border,
-                          width: active ? 2 : 1,
+                          color: active ? palette.primary : palette.border,
+                          width: active || palette.isHighContrast ? 1.5 : 1,
                         ),
-                        boxShadow: active
+                        boxShadow: active && !palette.isHighContrast
                             ? [
                                 BoxShadow(
-                                  color: AppColors.green.withValues(alpha: 0.25),
+                                  color: palette.primary.withValues(alpha: 0.22),
                                   blurRadius: 8,
                                   offset: const Offset(0, 2),
                                 ),
@@ -4044,7 +4880,7 @@ class _InteractiveTrainingScreenState extends State<InteractiveTrainingScreen>
                           Icon(
                             modeIcons[index],
                             size: 14,
-                            color: active ? Colors.white : AppColors.forest,
+                            color: active ? palette.onPrimary : palette.textPrimary,
                           ),
                           const SizedBox(width: 4),
                           Flexible(
@@ -4053,7 +4889,7 @@ class _InteractiveTrainingScreenState extends State<InteractiveTrainingScreen>
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
-                                color: active ? Colors.white : AppColors.forest,
+                                color: active ? palette.onPrimary : palette.textPrimary,
                                 fontWeight: active ? FontWeight.bold : FontWeight.w600,
                                 fontSize: 12,
                               ),
@@ -4075,28 +4911,32 @@ class _InteractiveTrainingScreenState extends State<InteractiveTrainingScreen>
             child: Column(
               children: [
                 Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Text(
-                      _isRunning
-                          ? (_selectedModeIndex == 2 && _isWaitingForHome
-                              ? 'STANDBY: UBIN 1'
-                              : 'TARGET: UBIN $_targetTile')
-                          : (_isDemoActive
-                              ? 'MEMUTAR ANIMASI PANDUAN'
-                              : 'Siap Memulai (${modeNames[_selectedModeIndex]})'),
-                      style: TextStyle(
-                        color: _isRunning
-                            ? AppColors.green
-                            : (_isDemoActive ? Colors.orange.shade800 : AppColors.muted),
-                        fontSize: 15,
-                        fontWeight: FontWeight.bold,
+                    Expanded(
+                      child: Text(
+                        _isRunning
+                            ? (_selectedModeIndex == 2 && _isWaitingForHome
+                                ? 'STANDBY: UBIN 1'
+                                : 'TARGET: UBIN $_targetTile')
+                            : (_isDemoActive
+                                ? 'MEMUTAR ANIMASI PANDUAN'
+                                : 'Siap Memulai (${modeNames[_selectedModeIndex]})'),
+                        style: TextStyle(
+                          color: _isRunning
+                              ? AppPalette.of(context).primary
+                              : (_isDemoActive
+                                  ? AppPalette.of(context).warningFg
+                                  : AppPalette.of(context).textMuted),
+                          fontSize: 15,
+                          fontWeight: FontWeight.bold,
+                        ),
                       ),
                     ),
+                    const SizedBox(width: 8),
                     Text(
                       '${_elapsedSeconds.toStringAsFixed(1)}s',
-                      style: const TextStyle(
-                        color: AppColors.forest,
+                      style: TextStyle(
+                        color: AppPalette.of(context).textPrimary,
                         fontSize: 22,
                         fontWeight: FontWeight.w900,
                       ),
@@ -4134,34 +4974,42 @@ class _InteractiveTrainingScreenState extends State<InteractiveTrainingScreen>
           const SizedBox(height: 16),
 
           // Baris Header Matras & Tombol Animasi Panduan
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              const Text(
-                'Bentuk Matras & Alur:',
-                style: TextStyle(
-                  color: AppColors.forest,
-                  fontSize: 14,
-                  fontWeight: FontWeight.w700,
+          SizedBox(
+            width: double.infinity,
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                Text(
+                  'Bentuk Matras & Alur:',
+                  style: TextStyle(
+                    color: AppPalette.of(context).textPrimary,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                  ),
                 ),
-              ),
-              OutlinedButton.icon(
-                onPressed: _isRunning ? null : _toggleDemoAnimation,
-                style: OutlinedButton.styleFrom(
-                  foregroundColor:
-                      _isDemoActive ? Colors.orange.shade800 : AppColors.green,
-                  side: BorderSide(
-                    color: _isDemoActive ? Colors.orange : AppColors.green,
-                    width: 1.5,
-                  ),
-                  backgroundColor: _isDemoActive
-                      ? Colors.orange.shade50
-                      : AppColors.softGreen,
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(10),
-                  ),
+                OutlinedButton.icon(
+                  onPressed: _isRunning ? null : _toggleDemoAnimation,
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: _isDemoActive
+                        ? AppPalette.of(context).warningFg
+                        : AppPalette.of(context).primary,
+                    side: BorderSide(
+                      color: _isDemoActive
+                          ? AppPalette.of(context).warningFg
+                          : AppPalette.of(context).primary,
+                      width: 1.5,
+                    ),
+                    backgroundColor: _isDemoActive
+                        ? AppPalette.of(context).warningBg
+                        : AppPalette.of(context).softGreen,
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10),
+                    ),
                 ),
                 icon: Icon(
                   _isDemoActive
@@ -4177,24 +5025,93 @@ class _InteractiveTrainingScreenState extends State<InteractiveTrainingScreen>
                   ),
                 ),
               ),
-            ],
+              ],
+            ),
           ),
           const SizedBox(height: 12),
 
           // MATRAS DINAMIS DENGAN ANIMASI TRANSISI (FSST 2X2, LATERAL 1X4, REACTIVE T-SHAPE)
           _buildMatrasLayout(),
 
-          const SizedBox(height: 22),
+          const SizedBox(height: 14),
+          // PR-02: Tombol Pengaturan Tempo & Repetisi Manual
+          OutlinedButton.icon(
+            onPressed: _isRunning
+                ? null
+                : () async {
+                    final patternLen = _selectedModeIndex == 0
+                        ? _fsstSequence.length
+                        : (_selectedModeIndex == 1 ? _lateralSequence.length : 6);
+                    final initial = _manualConfig ??
+                        ManualTrainingConfig(
+                          layoutId: _selectedModeIndex + 1,
+                          modeId: _selectedModeIndex == 2 ? 2 : 1,
+                          modeName: _selectedModeIndex == 0
+                              ? 'Sekuensial'
+                              : (_selectedModeIndex == 1 ? 'Lateral 1x4' : 'Acak Reaksi'),
+                          patternTargetCount: patternLen,
+                          repetitions: _selectedModeIndex == 2 ? _maxReactiveRounds : 1,
+                        );
+                    final picked = await showDialog<ManualTrainingConfig>(
+                      context: context,
+                      builder: (_) => ManualTrainingConfigDialog(initialConfig: initial),
+                    );
+                    if (picked != null && mounted) {
+                      setState(() {
+                        _manualConfig = picked;
+                        _totalSteps = picked.totalTargets;
+                        if (_selectedModeIndex == 2) {
+                          _maxReactiveRounds = picked.repetitions;
+                        }
+                      });
+                    }
+                  },
+            icon: const Icon(Icons.tune_rounded),
+            label: Text(
+              _manualConfig == null
+                  ? 'Atur Tempo & Repetisi Manual'
+                  : 'Manual: ${_manualConfig!.targetTempoMs} ms · ${_manualConfig!.repetitions} repetisi (${_manualConfig!.totalTargets} target)',
+            ),
+          ),
+
+          const SizedBox(height: 14),
 
           // Tombol Mulai / Hentikan
           SizedBox(
             width: double.infinity,
             height: 52,
             child: FilledButton(
-              onPressed: _isRunning ? _finishTraining : _startTraining,
+              onPressed: _isRunning
+                  ? () async {
+                      final confirm = await showDialog<bool>(
+                        context: context,
+                        builder: (ctx) => AlertDialog(
+                          title: const Text('Selesaikan sesi sekarang?'),
+                          content: const Text(
+                            'Sesi masih berjalan. Pilih "Lanjutkan" untuk meneruskan latihan, atau "Selesaikan" untuk mengakhiri sekarang.',
+                          ),
+                          actions: [
+                            TextButton(
+                              onPressed: () => Navigator.pop(ctx, false),
+                              child: const Text('Lanjutkan'),
+                            ),
+                            FilledButton(
+                              style: FilledButton.styleFrom(backgroundColor: const Color(0xFFB91C1C)),
+                              onPressed: () => Navigator.pop(ctx, true),
+                              child: const Text('Selesaikan'),
+                            ),
+                          ],
+                        ),
+                      );
+                      if (confirm == true && mounted) {
+                        _finishTraining();
+                      }
+                    }
+                  : _startTraining,
               style: FilledButton.styleFrom(
-                backgroundColor:
-                    _isRunning ? Colors.redAccent : AppColors.green,
+                backgroundColor: _isRunning
+                    ? AppPalette.of(context).errorFg
+                    : AppPalette.of(context).primary,
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(16),
                 ),
@@ -4220,14 +5137,14 @@ class _InteractiveTrainingScreenState extends State<InteractiveTrainingScreen>
 
   Widget _buildMatrasLayout() {
     return AnimatedSwitcher(
-      duration: const Duration(milliseconds: 380),
-      switchInCurve: Curves.easeOutBack,
+      duration: AppMotion.of(context, AppMotion.navigation),
+      switchInCurve: AppMotion.easeOut,
       switchOutCurve: Curves.easeIn,
       transitionBuilder: (child, animation) {
         return FadeTransition(
           opacity: animation,
           child: ScaleTransition(
-            scale: Tween<double>(begin: 0.92, end: 1.0).animate(animation),
+            scale: Tween<double>(begin: 0.96, end: 1.0).animate(animation),
             child: child,
           ),
         );
@@ -4253,20 +5170,25 @@ class _InteractiveTrainingScreenState extends State<InteractiveTrainingScreen>
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
           decoration: BoxDecoration(
-            color: AppColors.softGreen,
+            color: AppPalette.of(context).softGreen,
             borderRadius: BorderRadius.circular(12),
+            border: AppPalette.of(context).isHighContrast
+                ? Border.all(color: AppPalette.of(context).primary, width: 1.2)
+                : null,
           ),
-          child: const Row(
+          child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(Icons.grid_view_rounded, size: 14, color: AppColors.green),
-              SizedBox(width: 6),
-              Text(
-                'Bentuk Matras: Matrix 2×2 (FSST Step)',
-                style: TextStyle(
-                  color: AppColors.green,
-                  fontWeight: FontWeight.bold,
-                  fontSize: 12,
+              Icon(Icons.grid_view_rounded, size: 14, color: AppPalette.of(context).primary),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  'Bentuk Matras: Matrix 2×2 (FSST Step)',
+                  style: TextStyle(
+                    color: AppPalette.of(context).primary,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 12,
+                  ),
                 ),
               ),
             ],
@@ -4412,8 +5334,8 @@ class _InteractiveTrainingScreenState extends State<InteractiveTrainingScreen>
                 Expanded(
                   child: _MatrasTileWidget(
                     tileNum: 1,
-                    label: 'Kiri (1)',
-                    stepBadge: 'Langkah 1 & 7',
+                    label: 'Kiri',
+                    stepBadge: '1 & 7',
                     isTarget: isTargetActive && activeTile == 1,
                     pulseScale: _pulseScale,
                     onTap: () => _onTileStepped(1),
@@ -4423,8 +5345,8 @@ class _InteractiveTrainingScreenState extends State<InteractiveTrainingScreen>
                 Expanded(
                   child: _MatrasTileWidget(
                     tileNum: 2,
-                    label: 'Tengah 1 (2)',
-                    stepBadge: 'Langkah 2 & 6',
+                    label: 'Tengah 1',
+                    stepBadge: '2 & 6',
                     isTarget: isTargetActive && activeTile == 2,
                     pulseScale: _pulseScale,
                     onTap: () => _onTileStepped(2),
@@ -4434,8 +5356,8 @@ class _InteractiveTrainingScreenState extends State<InteractiveTrainingScreen>
                 Expanded(
                   child: _MatrasTileWidget(
                     tileNum: 3,
-                    label: 'Tengah 2 (3)',
-                    stepBadge: 'Langkah 3 & 5',
+                    label: 'Tengah 2',
+                    stepBadge: '3 & 5',
                     isTarget: isTargetActive && activeTile == 3,
                     pulseScale: _pulseScale,
                     onTap: () => _onTileStepped(3),
@@ -4445,8 +5367,8 @@ class _InteractiveTrainingScreenState extends State<InteractiveTrainingScreen>
                 Expanded(
                   child: _MatrasTileWidget(
                     tileNum: 4,
-                    label: 'Kanan (4)',
-                    stepBadge: 'Langkah 4 (Balik)',
+                    label: 'Kanan',
+                    stepBadge: '4 ↺',
                     isTarget: isTargetActive && activeTile == 4,
                     pulseScale: _pulseScale,
                     onTap: () => _onTileStepped(4),
@@ -4476,20 +5398,25 @@ class _InteractiveTrainingScreenState extends State<InteractiveTrainingScreen>
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
           decoration: BoxDecoration(
-            color: AppColors.softGreen,
+            color: AppPalette.of(context).softGreen,
             borderRadius: BorderRadius.circular(12),
+            border: AppPalette.of(context).isHighContrast
+                ? Border.all(color: AppPalette.of(context).primary, width: 1.2)
+                : null,
           ),
-          child: const Row(
+          child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(Icons.gamepad_rounded, size: 14, color: AppColors.green),
-              SizedBox(width: 6),
-              Text(
-                'Bentuk Matras: T-Shape (Reactive Step)',
-                style: TextStyle(
-                  color: AppColors.green,
-                  fontWeight: FontWeight.bold,
-                  fontSize: 12,
+              Icon(Icons.gamepad_rounded, size: 14, color: AppPalette.of(context).primary),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  'Bentuk Matras: T-Shape (Reactive Step)',
+                  style: TextStyle(
+                    color: AppPalette.of(context).primary,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 12,
+                  ),
                 ),
               ),
             ],
@@ -4564,8 +5491,8 @@ class _InteractiveTrainingScreenState extends State<InteractiveTrainingScreen>
                       Expanded(
                         child: _MatrasTileWidget(
                           tileNum: 1,
-                          label: 'Standby (Home)',
-                          stepBadge: '🏠 Home Base',
+                          label: 'Standby',
+                          stepBadge: 'Home Base',
                           icon: Icons.home_rounded,
                           isTarget: isHomeActive,
                           pulseScale: _pulseScale,
@@ -4585,10 +5512,14 @@ class _InteractiveTrainingScreenState extends State<InteractiveTrainingScreen>
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
           decoration: BoxDecoration(
-            color: isHomeActive ? const Color(0xFFECFDF5) : const Color(0xFFFFFBEB),
+            color: isHomeActive
+                ? AppPalette.of(context).softGreen
+                : AppPalette.of(context).warningBg,
             borderRadius: BorderRadius.circular(10),
             border: Border.all(
-              color: isHomeActive ? AppColors.green : Colors.amber.shade300,
+              color: isHomeActive
+                  ? AppPalette.of(context).primary
+                  : AppPalette.of(context).warningBorder,
             ),
           ),
           child: Row(
@@ -4597,17 +5528,23 @@ class _InteractiveTrainingScreenState extends State<InteractiveTrainingScreen>
               Icon(
                 isHomeActive ? Icons.home_rounded : Icons.flash_on_rounded,
                 size: 14,
-                color: isHomeActive ? AppColors.green : Colors.amber.shade800,
+                color: isHomeActive
+                    ? AppPalette.of(context).primary
+                    : AppPalette.of(context).warningFg,
               ),
               const SizedBox(width: 6),
-              Text(
-                isHomeActive
-                    ? 'Standby: Injak Ubin 1 di tengah untuk memicu target'
-                    : 'Stimulus Aktif: Segera injak Ubin $activeTile yang menyala!',
-                style: TextStyle(
-                  color: isHomeActive ? AppColors.green : Colors.amber.shade900,
-                  fontSize: 12,
-                  fontWeight: FontWeight.bold,
+              Flexible(
+                child: Text(
+                  isHomeActive
+                      ? 'Standby: Injak Ubin 1 di tengah untuk memicu target'
+                      : 'Stimulus Aktif: Segera injak Ubin $activeTile yang menyala!',
+                  style: TextStyle(
+                    color: isHomeActive
+                        ? AppPalette.of(context).primary
+                        : AppPalette.of(context).warningFg,
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold,
+                  ),
                 ),
               ),
             ],
@@ -4699,14 +5636,20 @@ class _MatrasTileWidget extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final disableMotion = MediaQuery.disableAnimationsOf(context);
     Widget tileContent = AnimatedContainer(
-      duration: const Duration(milliseconds: 220),
+      duration: AppMotion.of(context, AppMotion.navigation),
       decoration: BoxDecoration(
-        color: isTarget ? const Color(0xFF10B981) : const Color(0xFF1E293B),
+        color: isTarget
+            ? (palette.isHighContrast ? palette.primary : const Color(0xFF10B981))
+            : const Color(0xFF1E293B),
         borderRadius: BorderRadius.circular(16),
         border: Border.all(
-          color: isTarget ? Colors.white : const Color(0xFF475569),
-          width: isTarget ? 3.0 : 1.5,
+          color: isTarget
+              ? Colors.white
+              : (palette.isHighContrast ? Colors.white70 : const Color(0xFF475569)),
+          width: isTarget ? 3.0 : (palette.isHighContrast ? 2.0 : 1.5),
         ),
         boxShadow: isTarget
             ? [
@@ -4815,7 +5758,7 @@ class _MatrasTileWidget extends StatelessWidget {
       ),
     );
 
-    if (isTarget && pulseScale != null) {
+    if (isTarget && pulseScale != null && !disableMotion) {
       tileContent = ScaleTransition(
         scale: pulseScale!,
         child: tileContent,
@@ -4838,124 +5781,133 @@ class _SessionDetailDialog extends StatelessWidget {
   final SessionRecord session;
 
   @override
-  Widget build(BuildContext context) => AlertDialog(
-    backgroundColor: Colors.white,
-    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
-    title: Row(
-      children: [
-        Container(
-          padding: const EdgeInsets.all(8),
-          decoration: BoxDecoration(
-            color: AppColors.softGreen,
-            borderRadius: BorderRadius.circular(12),
-          ),
-          child: const Icon(
-            Icons.analytics_rounded,
-            color: AppColors.green,
-            size: 24,
-          ),
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    return AlertDialog(
+      backgroundColor: palette.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(24),
+        side: BorderSide(
+          color: palette.border,
+          width: palette.isHighContrast ? 1.5 : 0.0,
         ),
-        const SizedBox(width: 12),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                session.modeName,
-                style: const TextStyle(
-                  color: AppColors.forest,
-                  fontSize: 18,
-                  fontWeight: FontWeight.bold,
+      ),
+      title: Row(
+        children: [
+          Container(
+            padding: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+              color: palette.softGreen,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Icon(
+              Icons.analytics_rounded,
+              color: palette.primary,
+              size: 24,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  session.modeName,
+                  style: TextStyle(
+                    color: palette.textPrimary,
+                    fontSize: 18,
+                    fontWeight: FontWeight.bold,
+                  ),
                 ),
-              ),
-              Text(
-                session.dateText,
-                style: const TextStyle(color: AppColors.muted, fontSize: 13),
+                Text(
+                  session.dateText,
+                  style: TextStyle(color: palette.textMuted, fontSize: 13),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const SizedBox(height: 10),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceAround,
+            children: [
+              _SummaryStat(label: 'Akurasi', val: '${session.accuracyPercent}%'),
+              _SummaryStat(label: 'Total Langkah', val: '${session.totalSteps}'),
+              _SummaryStat(
+                label: 'Avg Reaksi',
+                val: '${session.avgReactionSeconds.toStringAsFixed(1).replaceAll('.', ',')} dtk',
               ),
             ],
           ),
-        ),
-      ],
-    ),
-    content: Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const SizedBox(height: 10),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceAround,
-          children: [
-            _SummaryStat(label: 'Akurasi', val: '${session.accuracyPercent}%'),
-            _SummaryStat(label: 'Total Langkah', val: '${session.totalSteps}'),
-            _SummaryStat(
-              label: 'Avg Reaksi',
-              val: '${session.avgReactionSeconds}s',
+          const SizedBox(height: 16),
+          Divider(color: palette.border),
+          const SizedBox(height: 10),
+          Text(
+            'Simetri Beban Kaki:',
+            style: TextStyle(
+              color: palette.textPrimary,
+              fontSize: 13,
+              fontWeight: FontWeight.bold,
             ),
-          ],
-        ),
-        const SizedBox(height: 16),
-        const Divider(color: AppColors.border),
-        const SizedBox(height: 10),
-        const Text(
-          'Simetri Beban Kaki:',
-          style: TextStyle(
-            color: AppColors.forest,
-            fontSize: 13,
-            fontWeight: FontWeight.bold,
           ),
-        ),
-        const SizedBox(height: 6),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Text(
-              'Kiri: ${session.bilateralSymmetry}%',
-              style: const TextStyle(fontSize: 12, color: AppColors.muted),
+          const SizedBox(height: 6),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                'Kiri: ${session.bilateralSymmetry}%',
+                style: TextStyle(fontSize: 12, color: palette.textMuted),
+              ),
+              Text(
+                'Kanan: ${100 - session.bilateralSymmetry}%',
+                style: TextStyle(fontSize: 12, color: palette.textMuted),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(6),
+            child: LinearProgressIndicator(
+              value: session.bilateralSymmetry / 100.0,
+              minHeight: 6,
+              backgroundColor: palette.border,
+              valueColor: AlwaysStoppedAnimation<Color>(palette.primary),
             ),
-            Text(
-              'Kanan: ${100 - session.bilateralSymmetry}%',
-              style: const TextStyle(fontSize: 12, color: AppColors.muted),
+          ),
+          const SizedBox(height: 16),
+          Text(
+            'Catatan Evaluasi Klinis:',
+            style: TextStyle(
+              color: palette.textPrimary,
+              fontSize: 13,
+              fontWeight: FontWeight.bold,
             ),
-          ],
-        ),
-        const SizedBox(height: 4),
-        ClipRRect(
-          borderRadius: BorderRadius.circular(6),
-          child: LinearProgressIndicator(
-            value: session.bilateralSymmetry / 100.0,
-            minHeight: 6,
-            backgroundColor: AppColors.border,
-            valueColor: const AlwaysStoppedAnimation<Color>(AppColors.green),
           ),
-        ),
-        const SizedBox(height: 16),
-        const Text(
-          'Catatan Evaluasi Klinis:',
-          style: TextStyle(
-            color: AppColors.forest,
-            fontSize: 13,
-            fontWeight: FontWeight.bold,
+          const SizedBox(height: 4),
+          Text(
+            session.clinicalNote,
+            style: TextStyle(
+              color: palette.textMuted,
+              fontSize: 13,
+              height: 1.45,
+            ),
           ),
-        ),
-        const SizedBox(height: 4),
-        Text(
-          session.clinicalNote,
-          style: const TextStyle(
-            color: AppColors.muted,
-            fontSize: 13,
-            height: 1.45,
-          ),
-        ),
-      ],
-    ),
-    actions: [
-      FilledButton(
-        style: FilledButton.styleFrom(backgroundColor: AppColors.green),
-        onPressed: () => Navigator.pop(context),
-        child: const Text('Tutup'),
+        ],
       ),
-    ],
-  );
+      actions: [
+        FilledButton(
+          style: FilledButton.styleFrom(backgroundColor: palette.primary),
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Tutup'),
+        ),
+      ],
+    );
+  }
 }
 
 class _PatientProfileDialog extends StatefulWidget {

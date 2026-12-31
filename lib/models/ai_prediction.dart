@@ -2,7 +2,7 @@ class AiPrediction {
   final int predictionId;
   final int sessionId;
   final String modelVersion;
-  final double? predictedValue; // estimasi hari ke target
+  final double? predictedValue; // estimasi jumlah sesi ke target akurasi
   final String predictionUnit;
   final double confidenceScore;
   final String? notes;
@@ -25,7 +25,7 @@ class AiPrediction {
       sessionId: json['session_id'] as int,
       modelVersion: json['model_version'] as String? ?? 'linreg-v1',
       predictedValue: (json['predicted_value'] as num?)?.toDouble(),
-      predictionUnit: json['prediction_unit'] as String? ?? 'days',
+      predictionUnit: json['prediction_unit'] as String? ?? 'sessions',
       confidenceScore: (json['confidence_score'] as num?)?.toDouble() ?? 0.0,
       notes: json['notes'] as String?,
       predictedAt: json['predicted_at'] != null
