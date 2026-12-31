@@ -126,3 +126,45 @@ Untuk menjalankan versi Web:
 ```bash
 flutter run -d chrome
 ```
+
+---
+
+## Engineering & Product Improvements
+
+*Branch `ux-polish` — hardening, scheduling/manual configuration, and UI/UX refinements. Status: UI/UX ready for team review; mobile app ready for local demo; not ready for production.*
+
+### Security & Code Review
+- Replaced hardcoded Wi-Fi credentials with AP provisioning and ignored `secrets.h` (`secrets.h.example`).
+- Added direct Supabase JWT auth (HS256/JWKS, ownership checks), fail-closed webhooks, `CORS_ORIGINS` allowlist, and sanitized errors.
+- Added forward migration `20261231000000_security_idempotency_and_features.sql` (RLS isolation, RPC hardening, `device_credential`, DB-level AI idempotency).
+- Previously committed Wi-Fi credentials require owner rotation; production migration deployment and hardware `X-Pairing-Token` validation remain pending.
+
+### Architecture & Code Quality
+- Reused a shared `httpx.AsyncClient` and improved Supabase HTTP error handling in FastAPI.
+- Extracted Flutter tokens (`AppPalette`, `AppMotion`), `HistoryTrendChart`, `ManualTrainingConfigDialog`, `SchedulePage`, and domain models with zero new UI dependencies.
+
+### Docker & Development Environment
+- Multi-stage non-root `backend/Dockerfile` (`appuser`, UID `10001`), pinned dependencies, `.dockerignore`, and `HEALTHCHECK`.
+- `backend/docker-compose.yml` requires secrets explicitly (`docker compose -f backend/docker-compose.yml config --quiet`).
+
+### New Features
+- **Manual training controls**: tempo, pattern repetitions, and step timeout (`ManualTrainingConfigDialog`); AI never overrides manual values.
+- **Rehabilitation scheduling**: program creation, daily activities, rescheduling, missed-day status, and progress (`SchedulePage`, local demo only).
+
+### UI/UX & Interaction Design
+- Preserved the forest-green/cream palette, Inter font, logo, and 4-tab navigation (`Beranda`, `Riwayat`, `Jadwal`, `Pengaturan`).
+- Replaced global `ColorFiltered` with `AppPalette.highContrast` (WCAG AAA `8.49:1–18.72:1` text; `12.37:1` borders).
+- Fixed large-text wrapping/overflow (`1.0x–2.0x`), `Reactive T` `Standby` / `Home Base` truncation, and `PopScope` Back confirmation (`Lanjutkan Latihan`, `Selesaikan & Simpan`, `Batalkan & Keluar`).
+- Upgraded `HistoryTrendChart` (shared geometry, ID selection, Indonesian axis labels `0`/`1,4`/`2,8`, `48 dp` segmented selector, `<`/`>` controls, invalid/duplicate filtering).
+- Unified motion via `AppMotion` with `disableAnimations` honored across all 7 animation sites.
+
+### Testing & Performance
+- **Flutter**: `flutter analyze --no-fatal-infos` (`0` errors, `0` warnings, `17` infos on Flutter `3.50.4`); `flutter test` (`28/28` passed).
+- **Backend**: `40/40` pytest tests previously passed in Docker `python:3.11-slim` (unchanged); non-root runtime image (`uid=10001`); `compose config` valid; migration verified on `postgres:17-alpine`.
+- **Android clean builds** (Flutter `3.50.4`, JDK `21`, debug signing): debug `152.19 MB`, profile `74.26 MB`.
+- **Emulator profile** (`Pixel_7_API_35`): cold start `474 ms`; `FrameTiming` (`n=420`) UI P50/P95 `0.41/1.57 ms`, raster `16.54/17.29 ms` (EGL vsync-paced; not physical GPU evidence).
+
+### Current Limitations
+- Flutter Supabase auth, real-data persistence, and session linking remain unimplemented; demo mode is explicitly separated from production (`--dart-define=SUPABASE_*`).
+- Physical ESP32/sensor/firmware validation, TalkBack testing, and clinical validation remain pending.
+- Release signing uses debug keys (`com.example.*`); Flutter SDK drifts across environments (`3.29.0` CI, `3.41.6` Vercel, `3.50.4` local).
