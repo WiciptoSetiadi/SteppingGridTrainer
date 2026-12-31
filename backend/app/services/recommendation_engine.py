@@ -15,8 +15,42 @@ from typing import List, Dict, Any, Optional
 from app.models.schemas import SessionFeatures, RecommendationResult
 from app.core.config import settings
 
+
 class RecommendationEngine:
     AVAILABLE_MODES_FLOW = ["Sekuensial", "Acak Reaksi", "Tempo Dinamis"]
+
+    @classmethod
+    def _compute_consecutive_high_streak(
+        cls,
+        session_id: int,
+        current_acc: float,
+        history_results: Optional[List[Dict[str, Any]]]
+    ) -> int:
+        """
+        Menghitung jumlah sesi berturut-turut (>= TARGET_ACCURACY) hingga sesi saat ini.
+        Sesi saat ini di-deduplikasi dari history_results berdasarkan session_id agar
+        tidak terhitung ganda ketika history diambil setelah upsert session_result.
+        """
+        prior_accs: List[float] = []
+        if history_results:
+            seen_ids = set()
+            for row in history_results:
+                row_session_id = row.get("session_id")
+                if row_session_id is not None:
+                    if row_session_id == session_id or row_session_id in seen_ids:
+                        continue
+                    seen_ids.add(row_session_id)
+                prior_accs.append(float(row.get("accuracy_percent", 0.0)))
+
+        # Gabungkan 2 sesi terakhir sebelum sesi ini + sesi saat ini
+        sequence = prior_accs[-2:] + [current_acc]
+        streak = 0
+        for acc in reversed(sequence):
+            if acc >= settings.TARGET_ACCURACY:
+                streak += 1
+            else:
+                break
+        return streak
 
     @classmethod
     def recommend(
@@ -31,23 +65,14 @@ class RecommendationEngine:
         avg_reaction = features.average_reaction_ms
         current_tempo = max(settings.MIN_TEMPO_MS, min(settings.MAX_TEMPO_MS, current_tempo_ms))
 
-        # Hitung cadence langkah per menit: 60000 / tempo_ms (Hollands et al., 2013)
-        cadence_steps_per_min = int(round(60000.0 / current_tempo))
+        # Hitung konsistensi performa berturut-turut tanpa double-counting sesi saat ini
+        high_accuracy_streak = cls._compute_consecutive_high_streak(
+            session_id=session_id,
+            current_acc=acc,
+            history_results=history_results
+        )
 
-        # Cek konsistensi performa pada riwayat sesi
-        high_accuracy_streak = 0
-        if history_results:
-            recent_accs = [
-                float(r.get("accuracy_percent", 0.0))
-                for r in history_results[-2:]
-            ]
-            recent_accs.append(acc)
-            high_accuracy_streak = sum(1 for a in recent_accs if a >= settings.TARGET_ACCURACY)
-        else:
-            if acc >= settings.TARGET_ACCURACY:
-                high_accuracy_streak = 1
-
-        # KONDISI 1: Akurasi >= 90% (Performa Sangat Baik)
+        # KONDISI 1: Akurasi >= TARGET_ACCURACY (default 90%) — Performa Sangat Baik
         if acc >= settings.TARGET_ACCURACY:
             new_tempo = int(round(current_tempo * 0.90))
             new_tempo = max(settings.MIN_TEMPO_MS, new_tempo)
@@ -60,9 +85,16 @@ class RecommendationEngine:
                     curr_idx = cls.AVAILABLE_MODES_FLOW.index(current_mode)
                     if curr_idx < len(cls.AVAILABLE_MODES_FLOW) - 1:
                         new_mode = cls.AVAILABLE_MODES_FLOW[curr_idx + 1]
-                        mode_note = f" Anda telah konsisten di atas 90% selama 3 sesi, siap beralih ke Mode '{new_mode}'!"
+                        mode_note = (
+                            f" Anda telah konsisten di atas {settings.TARGET_ACCURACY:.0f}% "
+                            f"selama 3 sesi, siap beralih ke Mode '{new_mode}'!"
+                        )
                 except ValueError:
                     new_mode = "Acak Reaksi"
+                    mode_note = (
+                        f" Anda telah konsisten di atas {settings.TARGET_ACCURACY:.0f}% "
+                        f"selama 3 sesi, siap beralih ke Mode '{new_mode}'!"
+                    )
 
             text = (
                 f"Luar biasa! Akurasi Anda mencapai {acc:.1f}% dengan rata-rata reaksi {avg_reaction:.0f} ms. "
@@ -75,8 +107,7 @@ class RecommendationEngine:
                 recommendation_text=text
             )
 
-        # KONDISI 2: Akurasi 70% hingga < 90% (Stabil & Membaik)
-        # Sesuai template teks Figma & protokol VCT Hollands et al. (2013):
+        # KONDISI 2: Akurasi 70% hingga < TARGET_ACCURACY (Stabil & Membaik)
         elif acc >= 70.0:
             text = (
                 "Langkah latihan stabil. Pertahankan ritme yang nyaman. "

@@ -1,4 +1,6 @@
 import logging
+from contextlib import asynccontextmanager
+import httpx
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import settings
@@ -11,14 +13,18 @@ logging.basicConfig(
 )
 logger = logging.getLogger("stepping_grid_backend")
 
-from contextlib import asynccontextmanager
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info(f"Stepping Grid Trainer AI Backend Service v{settings.APP_VERSION} dimulai.")
-    logger.info(f"Target Supabase: {settings.SUPABASE_URL}")
-    yield
+    logger.info("Stepping Grid Trainer AI Backend Service v%s dimulai.", settings.APP_VERSION)
+    logger.info("Target Supabase: %s", settings.SUPABASE_URL)
+    if not (settings.WEBHOOK_SECRET or "").strip():
+        logger.warning("WEBHOOK_SECRET belum dikonfigurasi; endpoint webhook akan menolak request (fail-closed).")
+    async with httpx.AsyncClient(timeout=10.0) as http_client:
+        app.state.http_client = http_client
+        yield
     logger.info("Stepping Grid Trainer AI Backend Service dimatikan.")
+
 
 app = FastAPI(
     title=settings.APP_NAME,
@@ -29,20 +35,20 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-# Setup CORS
+# Restrict CORS to explicit origin allowlist (never wildcard with credentials)
+allowed_origins = settings.cors_origins_list
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=allowed_origins,
+    allow_credentials=bool(allowed_origins),
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Webhook-Secret"],
 )
 
 # Register routers
 app.include_router(health.router)
 app.include_router(webhook.router)
 app.include_router(analytics.router)
-
 
 
 if __name__ == "__main__":

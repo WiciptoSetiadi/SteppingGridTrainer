@@ -29,7 +29,7 @@ class PredictionEngine:
                 session_id=session_id,
                 model_version=model_version,
                 predicted_value=None,
-                prediction_unit="days",
+                prediction_unit="sessions",
                 confidence_score=0.0,
                 notes=f"Prediksi membutuhkan minimal {settings.MIN_SESSIONS_FOR_PREDICTION} sesi latihan. Saat ini baru terdapat {session_count} sesi."
             )
@@ -49,7 +49,7 @@ class PredictionEngine:
                 session_id=session_id,
                 model_version=model_version,
                 predicted_value=0.0,
-                prediction_unit="days",
+                prediction_unit="sessions",
                 confidence_score=round(min(1.0, session_count / 10.0), 3),
                 notes=f"Target akurasi {target_accuracy:.0f}% telah tercapai ({latest_acc:.1f}%). Pertahankan konsistensi latihan Anda!"
             )
@@ -77,7 +77,7 @@ class PredictionEngine:
                 session_id=session_id,
                 model_version=model_version,
                 predicted_value=None,
-                prediction_unit="days",
+                prediction_unit="sessions",
                 confidence_score=round(confidence, 3),
                 notes="Tren peningkatan akurasi belum terdeteksi secara konsisten. Teruslah berlatih."
             )
@@ -100,7 +100,7 @@ class PredictionEngine:
             session_id=session_id,
             model_version=model_version,
             predicted_value=float(rounded_sessions),
-            prediction_unit="days",
+            prediction_unit="sessions",
             confidence_score=round(confidence, 3),
             notes=notes
         )

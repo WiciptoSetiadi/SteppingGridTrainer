@@ -47,8 +47,8 @@ class SessionFeatures(BaseModel):
 class PredictionResult(BaseModel):
     session_id: int
     model_version: str = "linreg-v1"
-    predicted_value: Optional[float] = None  # days to target
-    prediction_unit: str = "days"
+    predicted_value: Optional[float] = None  # estimated sessions to reach target accuracy
+    prediction_unit: str = "sessions"
     confidence_score: float = 0.0
     notes: Optional[str] = None
 
