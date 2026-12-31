@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   ai-service:
     build:
@@ -11,10 +9,13 @@ services:
       - "8000:8000"
     environment:
       - SUPABASE_URL=${SUPABASE_URL:-http://host.docker.internal:54321}
-      - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY:-placeholder-key}
-      - WEBHOOK_SECRET=${WEBHOOK_SECRET:-}
-      - MIN_SESSIONS_FOR_PREDICTION=5
-      - TARGET_ACCURACY=90.0
+      - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY:?SUPABASE_SERVICE_ROLE_KEY is required}
+      - SUPABASE_JWT_SECRET=${SUPABASE_JWT_SECRET:-}
+      - SUPABASE_JWKS_URL=${SUPABASE_JWKS_URL:-}
+      - WEBHOOK_SECRET=${WEBHOOK_SECRET:?WEBHOOK_SECRET is required}
+      - CORS_ORIGINS=${CORS_ORIGINS:-}
+      - MIN_SESSIONS_FOR_PREDICTION=${MIN_SESSIONS_FOR_PREDICTION:-5}
+      - TARGET_ACCURACY=${TARGET_ACCURACY:-90.0}
       - HOST=0.0.0.0
       - PORT=8000
     extra_hosts:
