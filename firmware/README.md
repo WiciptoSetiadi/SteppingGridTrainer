@@ -83,11 +83,10 @@ Buka **Tools $\rightarrow$ Manage Libraries...**, cari dan instal library:
 ### Langkah 3: Buka & Konfigurasi Kode Firmware
 1. Buka file:
    `firmware/esp32_stepping_grid/esp32_stepping_grid.ino`
-2. Konfigurasi Wi-Fi sudah disesuaikan dengan router MiFi ADVAN Anda:
+2. Setel Wi-Fi melalui portal AP **`SteppingGrid-Setup`** (`http://192.168.4.1`) yang tersimpan di NVS, atau gunakan file lokal `secrets.h` (di-ignore di `.gitignore`):
    ```cpp
-   const char* WIFI_SSID     = "ADVAN MF01-83405B";  // SSID MiFi
-   const char* WIFI_PASSWORD = "085848719373";      // Kata Sandi MiFi
-   const char* ROUTER_IP     = "192.168.0.1";       // IP Router MiFi Advan
+   const char* WIFI_SSID     = "<YOUR_WIFI_SSID>";
+   const char* WIFI_PASSWORD = "<YOUR_WIFI_PASSWORD>";
    ```
 3. Konfigurasi Supabase sudah terisi otomatis sesuai project Anda (`rtvtralxxvzxitdqjrco.supabase.co`).
 

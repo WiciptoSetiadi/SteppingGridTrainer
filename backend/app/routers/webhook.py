@@ -1,19 +1,24 @@
 import logging
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
-from typing import Dict, Any
+from typing import Optional
+import httpx
+from fastapi import APIRouter, BackgroundTasks, Depends, Request, status
 from app.core.security import verify_webhook_signature
+from app.repositories.supabase_repo import SupabaseRepository
 from app.services.ai_pipeline import AIPipeline
 from app.models.schemas import SessionCompletedWebhook
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["Webhooks"])
 
-async def run_pipeline_task(session_id: int):
+
+async def run_pipeline_task(session_id: int, http_client: Optional[httpx.AsyncClient] = None):
     try:
-        pipeline = AIPipeline()
+        repo = SupabaseRepository(client=http_client)
+        pipeline = AIPipeline(repo=repo)
         await pipeline.run(session_id=session_id)
-    except Exception as e:
-        logger.error(f"Gagal menjalankan AI pipeline untuk session {session_id}: {str(e)}", exc_info=True)
+    except Exception as exc:
+        logger.error("Gagal menjalankan AI pipeline untuk session_id=%s (%s)", session_id, type(exc).__name__)
+
 
 @router.post(
     "/webhook/session-completed",
@@ -21,7 +26,8 @@ async def run_pipeline_task(session_id: int):
     dependencies=[Depends(verify_webhook_signature)]
 )
 async def handle_session_completed(
-    payload: Dict[str, Any],
+    payload: SessionCompletedWebhook,
+    request: Request,
     background_tasks: BackgroundTasks
 ):
     """
@@ -29,26 +35,22 @@ async def handle_session_completed(
     Dipanggil otomatis saat training_session berstatus 'completed'.
     Mereturn status 202 Accepted dan memproses ekstraksi metrik serta AI di background.
     """
-    # Ekstraksi session_id dari format payload Supabase atau direct JSON
-    session_id = None
-    record = payload.get("record")
-    if record and isinstance(record, dict):
-        status_val = record.get("session_status")
-        if status_val == "completed":
-            session_id = record.get("session_id")
+    session_id: Optional[int] = None
+    if payload.record is not None:
+        if payload.record.session_status == "completed":
+            session_id = payload.record.session_id
     else:
-        # Fallback jika dikirim langsung { "session_id": 123, "session_status": "completed" }
-        if payload.get("session_status") == "completed" or "session_id" in payload:
-            session_id = payload.get("session_id")
+        if payload.session_status == "completed" and payload.session_id is not None:
+            session_id = payload.session_id
 
-    if not session_id:
+    if not session_id or session_id <= 0:
         return {
             "status": "ignored",
-            "message": "Payload tidak memuat session_id atau status sesi bukan 'completed'."
+            "message": "Payload tidak memuat session_id valid atau status sesi bukan 'completed'."
         }
 
-    # Jadwalkan pengerjaan AI pipeline secara asinkron
-    background_tasks.add_task(run_pipeline_task, session_id)
+    http_client: Optional[httpx.AsyncClient] = getattr(request.app.state, "http_client", None)
+    background_tasks.add_task(run_pipeline_task, session_id, http_client)
 
     return {
         "status": "accepted",

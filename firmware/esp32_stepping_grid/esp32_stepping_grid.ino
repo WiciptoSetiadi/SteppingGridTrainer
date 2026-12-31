@@ -1,29 +1,22 @@
 /*
  * ==============================================================================
- * STEPPING GRID TRAINER - ESP32 FIRMWARE v1.2.0 (UNIVERSAL SAME-WIFI + CLOUD)
+ * STEPPING GRID TRAINER - ESP32 FIRMWARE v2.0.0 (AUTHENTICATED TELEMETRY + TLS)
  * ==============================================================================
- * Sistem Terapi Jalan & Keseimbangan Pasca-Stroke berbasis Matras Ubin Interaktif
- * Mendukung koneksi ke WI-FI APAPUN yang sama dengan HP Android:
- *   1. Auto-Discovery Lokal via UDP Broadcast (Port 4210) & mDNS (steppinggrid.local)
- *   2. Kontrol & Sinkronisasi Real-Time via Local HTTP Server (Port 80)
- *   3. Portal Ganti Wi-Fi (AP "SteppingGrid-Setup" di 192.168.4.1) tersimpan di NVS Flash
- *   4. Sinkronisasi Cloud Supabase otomatis jika Wi-Fi terhubung ke internet
+ * Hardware pinout preserved from v1.2.0:
+ *   1. Shift Register 74HC595: DS=GPIO25, SH_CP=GPIO33, ST_CP=GPIO32
+ *   2. Active-LOW Sensors (INPUT_PULLUP): U1=GPIO4, U2=GPIO12, U3=GPIO14, U4=GPIO27
+ *   3. LCD I2C 16x2 (0x27): SDA=GPIO21, SCL=GPIO22
+ *   4. DFPlayer Mini (UART2): RX2=GPIO16, TX2=GPIO17
  *
- * HARDWARE CONFIGURATION:
- * 1. Microcontroller: ESP32 DevKit V1
- * 2. Shift Register: 74HC595 (Pengendali 4 LED Target Ubin)
- *    - DS    / Data  : GPIO 25 (Pin 14 IC 74HC595)
- *    - SH_CP / Clock : GPIO 33 (Pin 11 IC 74HC595)
- *    - ST_CP / Latch : GPIO 32 (Pin 12 IC 74HC595)
- * 3. Sensor Pijakan Ubin (Limit Switch Active-LOW dengan Internal Pullup):
- *    - Ubin 1 (Depan-Kiri)   : GPIO 4
- *    - Ubin 2 (Depan-Kanan)  : GPIO 12
- *    - Ubin 3 (Belakang-Kiri) : GPIO 14
- *    - Ubin 4 (Belakang-Kanan): GPIO 27
- * 4. Display: LCD I2C 16x2 (Address 0x27 atau 0x3F)
- *    - SDA: GPIO 21, SCL: GPIO 22
- * 5. Audio Player: DFRobot DFPlayer Mini (UART2 Hardware Serial)
- *    - RX2: GPIO 16, TX2: GPIO 17
+ * Security & Telemetry updates (v2.0.0):
+ *   - No hardcoded Wi-Fi password, no Supabase key, no service_role key in firmware
+ *   - Uses ignored local secrets.h (copy from secrets.h.example) or NVS provisioning
+ *   - Uses validated Root CA TLS (setCACert) + NTP time sync (no setInsecure())
+ *   - Uses per-device X-Device-Key against device-heartbeat & device-sync Edge Functions
+ *   - Requires POST + X-Pairing-Token for local /mode, /start, /stop (no CORS *)
+ *   - Bounded non-blocking ring buffer (32 step events) flushed outside sensor debounce
+ *   - Sends real step_log telemetry (target_hit, wrong_step, timeout); NO fabricated session_result
+ *   - Supports session_config target_tempo_ms, step_timeout_ms, total_targets & repetitions
  * ==============================================================================
  */
 
@@ -38,33 +31,31 @@
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
+#include <time.h>
+
+#if __has_include("secrets.h")
+  #include "secrets.h"
+#else
+  #define SGT_WIFI_SSID           ""
+  #define SGT_WIFI_PASSWORD       ""
+  #define SGT_SUPABASE_BASE_URL   ""
+  #define SGT_DEVICE_API_KEY      ""
+  #define SGT_LOCAL_PAIRING_TOKEN ""
+  static const char SGT_SUPABASE_ROOT_CA[] PROGMEM = "";
+#endif
 
 // ============================================================================
-// 1. KONFIGURASI JARINGAN WI-FI UNIVERSAL & SUPABASE CLOUD
+// 1. KONFIGURASI JARINGAN & IDENTITAS PERANGKAT
 // ============================================================================
-// Default awal bila belum pernah menyetel Wi-Fi lewat portal SteppingGrid-Setup
-const char* DEFAULT_WIFI_SSID     = "ADVAN MF01-83405B";
-const char* DEFAULT_WIFI_PASSWORD = "085848719373";
-
-// Portal Setup Wi-Fi (tahan Ubin 1 + Ubin 4 saat boot, atau otomatis saat Wi-Fi gagal)
 const char* SETUP_AP_SSID         = "SteppingGrid-Setup";
-
-// Auto-Discovery UDP Port (sama dengan aplikasi Android)
-const int UDP_DISCOVERY_PORT      = 4210;
+const int   UDP_DISCOVERY_PORT    = 4210;
 const char* DISCOVERY_PROBE       = "STEPPING_GRID_DISCOVER";
+const char* DEVICE_CODE           = "SGT-01";
+const char* FIRMWARE_VERSION      = "2.0.0";
 
-// Endpoint Supabase REST API
-const char* SUPABASE_URL  = "https://rtvtralxxvzxitdqjrco.supabase.co/rest/v1";
-const char* SUPABASE_KEY  = "sb_publishable_9Z8VFKtqUnlXfWyzXgMi3g_udj5JQ5r";
-
-// Identitas Perangkat Matras
-const char* DEVICE_CODE      = "SGT-01";
-const int   DEVICE_ID_DB     = 1;
-const char* FIRMWARE_VERSION = "1.2.0";
-
-// Interval Waktu IoT (milidetik)
 const unsigned long HEARTBEAT_INTERVAL   = 20000;
 const unsigned long REMOTE_POLL_INTERVAL = 3500;
+const unsigned long FLUSH_INTERVAL_MS    = 800;
 
 Preferences preferences;
 WiFiUDP udp;
@@ -72,14 +63,14 @@ WebServer server(80);
 String savedWifiSsid = "";
 String savedWifiPass = "";
 bool apPortalActive  = false;
+bool ntpSynced       = false;
 
 // ============================================================================
-// 2. DEFINISI PIN ESP32
+// 2. DEFINISI PIN ESP32 (DIPERTAHANKAN DARI v1.2.0)
 // ============================================================================
-const int PIN_DATA  = 25; // DS (Pin 14 IC 595)
-const int PIN_CLOCK = 33; // SH_CP (Pin 11 IC 595)
-const int PIN_LATCH = 32; // ST_CP (Pin 12 IC 595)
-
+const int PIN_DATA      = 25;
+const int PIN_CLOCK     = 33;
+const int PIN_LATCH     = 32;
 const int PIN_SENSOR_U1 = 4;
 const int PIN_SENSOR_U2 = 12;
 const int PIN_SENSOR_U3 = 14;
@@ -88,7 +79,7 @@ const int PIN_SENSOR_U4 = 27;
 #define FPSERIAL Serial2
 
 // ============================================================================
-// 3. OBJEK HARDWARE & KONSTANTA
+// 3. HARDWARE & STATE
 // ============================================================================
 LiquidCrystal_I2C lcd(0x27, 16, 2);
 DFRobotDFPlayerMini dfplayer;
@@ -111,33 +102,127 @@ const int AUDIO_FINISH        = 7;
 enum SystemState { STATE_MENU, STATE_RUNNING, STATE_FINISHED };
 SystemState currentState = STATE_MENU;
 
-int currentMode = 0; // 0: FSST 2x2, 1: Lateral 1x4, 2: Reactive T-Shape
+int currentMode = 0; // 0: Sekuensial 2x2, 1: Lateral 1x4, 2: Acak Reaksi T-Shape
+const int fsstSequence[]    = {1, 2, 4, 3}; // 4 target/siklus (layout SQUARE_2X2)
+const int FSST_PATTERN_LEN  = 4;
+const int lateralSequence[] = {1, 2, 3, 4, 3, 2}; // 6 target/siklus
+const int LATERAL_PATTERN_LEN = 6;
 
-unsigned long startTime = 0;
-unsigned long totalElapsedTime = 0;
-int currentStepIndex = 0;
+// Configurable runtime session parameters (loaded from session_config)
+unsigned long sessionTempoMs   = 1500;
+unsigned long sessionTimeoutMs = 10000;
+int sessionTotalTargets        = 20;
+int sessionRepetitions         = 5;
+int tilePositionIds[5]         = {0, 1, 2, 3, 4}; // 1-indexed tile -> position_id
 
-const int fsstSequence[] = {1, 2, 4, 3, 1};
-const int FSST_TOTAL_STEPS = 5;
+unsigned long startTime           = 0;
+unsigned long totalElapsedTime    = 0;
+unsigned long targetShownAt       = 0;
+unsigned long lastHeartbeatTime   = 0;
+unsigned long lastPollTime        = 0;
+unsigned long lastFlushTime       = 0;
+int currentStepNumber             = 0;
+int currentTargetTile             = 1;
+bool isWaitingForHome             = true;
+bool wifiIsConnected              = false;
+long remoteActiveSessionId        = 0;
+bool remoteCompletionPending      = false;
+bool remoteStopPending            = false;
+unsigned long droppedEventsCount  = 0;
 
-const int lateralSequence[] = {1, 2, 3, 4, 3, 2, 1};
-const int LATERAL_TOTAL_STEPS = 7;
+// Bounded ring buffer for non-blocking step telemetry
+struct StepEvent {
+  long sessionId;
+  int positionId;
+  int stepNumber;
+  char eventType[16]; // target_hit | wrong_step | timeout
+  bool isCorrect;
+  long reactionTimeMs;
+  char eventAtIso[25];
+};
 
-int reactiveRoundsCompleted = 0;
-const int TOTAL_REACTIVE_ROUNDS = 5;
-int currentTargetTile = 1;
-bool isWaitingForHome = true;
-unsigned long totalReactionTime = 0;
-unsigned long reactionStartTime = 0;
+const int STEP_QUEUE_CAP = 32;
+StepEvent stepQueue[STEP_QUEUE_CAP];
+int qHead  = 0;
+int qTail  = 0;
+int qCount = 0;
 
-unsigned long lastHeartbeatTime = 0;
-unsigned long lastPollTime = 0;
-bool wifiIsConnected = false;
-long remoteActiveSessionId = 0;
+bool enqueueStepEvent(
+  long sessionId,
+  int positionId,
+  int stepNumber,
+  const char* eventType,
+  bool isCorrect,
+  long reactionTimeMs
+) {
+  if (qCount >= STEP_QUEUE_CAP) {
+    droppedEventsCount++;
+    return false;
+  }
+  StepEvent& ev = stepQueue[qTail];
+  ev.sessionId = sessionId;
+  ev.positionId = positionId;
+  ev.stepNumber = stepNumber;
+  strncpy(ev.eventType, eventType, sizeof(ev.eventType) - 1);
+  ev.eventType[sizeof(ev.eventType) - 1] = '\0';
+  ev.isCorrect = isCorrect;
+  ev.reactionTimeMs = reactionTimeMs;
+
+  time_t now = time(nullptr);
+  if (now > 1700000000) {
+    struct tm timeinfo;
+    gmtime_r(&now, &timeinfo);
+    strftime(ev.eventAtIso, sizeof(ev.eventAtIso), "%Y-%m-%dT%H:%M:%SZ", &timeinfo);
+  } else {
+    ev.eventAtIso[0] = '\0';
+  }
+
+  qTail = (qTail + 1) % STEP_QUEUE_CAP;
+  qCount++;
+  return true;
+}
 
 // ============================================================================
-// 4. FUNGSI DRIVER HARDWARE
+// 4. DRIVER HARDWARE & UTILITAS
 // ============================================================================
+String htmlEscape(const String& input) {
+  String out;
+  out.reserve(input.length());
+  for (size_t i = 0; i < input.length(); i++) {
+    char c = input[i];
+    if (c == '&') out += "&amp;";
+    else if (c == '<') out += "&lt;";
+    else if (c == '>') out += "&gt;";
+    else if (c == '"') out += "&quot;";
+    else if (c == '\'') out += "&#39;";
+    else out += c;
+  }
+  return out;
+}
+
+bool constantTimeEquals(const String& a, const String& b) {
+  if (a.length() != b.length() || a.length() == 0) return false;
+  uint8_t diff = 0;
+  for (size_t i = 0; i < a.length(); i++) {
+    diff |= (uint8_t)(a[i] ^ b[i]);
+  }
+  return diff == 0;
+}
+
+bool requireLocalPairing() {
+  String configured = String(SGT_LOCAL_PAIRING_TOKEN);
+  if (configured.length() < 8) {
+    server.send(503, "application/json", "{\"error\":\"Local pairing token not configured\"}");
+    return false;
+  }
+  String provided = server.header("X-Pairing-Token");
+  if (!constantTimeEquals(provided, configured)) {
+    server.send(401, "application/json", "{\"error\":\"Unauthorized\"}");
+    return false;
+  }
+  return true;
+}
+
 void updateLEDs(byte pattern) {
   digitalWrite(PIN_LATCH, LOW);
   shiftOut(PIN_DATA, PIN_CLOCK, MSBFIRST, pattern);
@@ -152,8 +237,14 @@ bool isTileStepped(int tileNum) {
     case 3: pin = PIN_SENSOR_U3; break;
     case 4: pin = PIN_SENSOR_U4; break;
   }
-  if (pin == -1) return false;
-  return (digitalRead(pin) == LOW);
+  return (pin != -1) && (digitalRead(pin) == LOW);
+}
+
+int readAnySteppedTile() {
+  for (int t = 1; t <= 4; t++) {
+    if (isTileStepped(t)) return t;
+  }
+  return 0;
 }
 
 byte getLEDPattern(int tileNum) {
@@ -167,9 +258,13 @@ byte getLEDPattern(int tileNum) {
 }
 
 void playSound(int track) {
-  if (dfPlayerReady) {
-    dfplayer.play(track);
-  }
+  if (dfPlayerReady) dfplayer.play(track);
+}
+
+int nextTargetForStep(int stepIdx) {
+  if (currentMode == 0) return fsstSequence[stepIdx % FSST_PATTERN_LEN];
+  if (currentMode == 1) return lateralSequence[stepIdx % LATERAL_PATTERN_LEN];
+  return random(2, 5);
 }
 
 void displayMenu() {
@@ -177,21 +272,19 @@ void displayMenu() {
   lcd.setCursor(0, 0);
   if (currentMode == 0)      { lcd.print("M1:FSST 2x2     "); updateLEDs(LED_U1); }
   else if (currentMode == 1) { lcd.print("M2:LATERAL 1x4  "); updateLEDs(LED_U2); }
-  else if (currentMode == 2) { lcd.print("M3:REACTIVE T   "); updateLEDs(LED_U3); }
-
+  else                       { lcd.print("M3:REACTIVE T   "); updateLEDs(LED_U3); }
   lcd.setCursor(0, 1);
   lcd.print("U1-3:MOD U4:MULAI");
 }
 
 void resetSessionVariables() {
-  currentStepIndex = 0;
-  reactiveRoundsCompleted = 0;
-  totalReactionTime = 0;
-  isWaitingForHome = true;
-  if (currentMode == 0) currentTargetTile = fsstSequence[0];
-  else if (currentMode == 1) currentTargetTile = lateralSequence[0];
-  else currentTargetTile = 1;
+  currentStepNumber = 0;
+  isWaitingForHome = (currentMode == 2);
+  currentTargetTile = (currentMode == 2) ? 1 : nextTargetForStep(0);
   startTime = millis();
+  targetShownAt = millis();
+  remoteCompletionPending = false;
+  remoteStopPending = false;
 }
 
 String getStateString() {
@@ -200,17 +293,8 @@ String getStateString() {
   return "menu";
 }
 
-int getActiveTargetTile() {
-  if (currentState == STATE_RUNNING) {
-    if (currentMode == 0) return fsstSequence[min(currentStepIndex, FSST_TOTAL_STEPS - 1)];
-    if (currentMode == 1) return lateralSequence[min(currentStepIndex, LATERAL_TOTAL_STEPS - 1)];
-    return isWaitingForHome ? 1 : currentTargetTile;
-  }
-  return currentMode + 1;
-}
-
 String buildStatusJson() {
-  StaticJsonDocument<384> doc;
+  StaticJsonDocument<512> doc;
   doc["device_code"] = DEVICE_CODE;
   doc["firmware"] = FIRMWARE_VERSION;
   doc["status"] = "online";
@@ -219,27 +303,28 @@ String buildStatusJson() {
   doc["port"] = 80;
   doc["state"] = getStateString();
   doc["mode"] = currentMode;
-  doc["step"] = (currentMode == 2) ? reactiveRoundsCompleted : currentStepIndex;
-  doc["target_tile"] = getActiveTargetTile();
+  doc["step"] = currentStepNumber;
+  doc["total_targets"] = sessionTotalTargets;
+  doc["tempo_ms"] = sessionTempoMs;
+  doc["step_timeout_ms"] = sessionTimeoutMs;
+  doc["target_tile"] = currentTargetTile;
   doc["waiting_home"] = isWaitingForHome;
+  doc["dropped_events"] = droppedEventsCount;
   doc["elapsed_ms"] = (currentState == STATE_RUNNING) ? (millis() - startTime) : totalElapsedTime;
-
   String out;
   serializeJson(doc, out);
   return out;
 }
 
 // ============================================================================
-// 5. LOCAL DISCOVERY (UDP PORT 4210) & HTTP SERVER (PORT 80) + SETUP PORTAL
+// 5. LOCAL DISCOVERY (UDP 4210) & AUTHENTICATED HTTP SERVER (PORT 80)
 // ============================================================================
 void handleUdpDiscovery() {
   int packetSize = udp.parsePacket();
   if (packetSize <= 0) return;
-
   char incoming[128];
   int len = udp.read(incoming, sizeof(incoming) - 1);
   if (len > 0) incoming[len] = '\0';
-
   String msg = String(incoming);
   msg.trim();
   if (msg.indexOf(DISCOVERY_PROBE) >= 0) {
@@ -247,76 +332,66 @@ void handleUdpDiscovery() {
     udp.beginPacket(udp.remoteIP(), udp.remotePort());
     udp.print(reply);
     udp.endPacket();
-    Serial.print("[UDP] Membalas discovery dari ");
-    Serial.println(udp.remoteIP());
   }
 }
 
 void setupWebServerRoutes() {
-  // Halaman utama konfigurasi Wi-Fi universal (buka IP ESP32 atau 192.168.4.1 di browser HP)
+  const char* headerKeys[] = {"X-Pairing-Token"};
+  server.collectHeaders(headerKeys, 1);
+
   server.on("/", HTTP_GET, []() {
     String currentNet = (WiFi.status() == WL_CONNECTED)
-        ? (WiFi.SSID() + " (" + WiFi.localIP().toString() + ")")
+        ? (htmlEscape(WiFi.SSID()) + " (" + WiFi.localIP().toString() + ")")
         : "Belum terhubung ke Wi-Fi (Mode Setup AP)";
     String html = "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
-      "<title>Stepping Grid Wi-Fi Setup</title>"
-      "<style>body{font-family:sans-serif;background:#f7f7f1;color:#193a35;padding:20px;max-width:420px;margin:auto;}"
-      ".card{background:#fff;padding:20px;border-radius:16px;box-shadow:0 2px 10px rgba(0,0,0,.08);}"
-      "input{width:100%;padding:12px;margin:8px 0 14px;border:1px solid #cbd5e1;border-radius:10px;box-sizing:border-box;font-size:15px;}"
-      "button{width:100%;padding:13px;background:#126c5b;color:#fff;border:none;border-radius:12px;font-weight:bold;font-size:15px;}"
-      ".badge{background:#e8f2e9;color:#126c5b;padding:8px 12px;border-radius:10px;font-size:13px;margin-bottom:14px;}</style></head><body>"
-      "<div class='card'><h2>Stepping Grid Trainer</h2>"
-      "<div class='badge'>Status: " + currentNet + "</div>"
-      "<p>Masukkan Wi-Fi apa saja yang sama dengan HP Anda (Hotspot HP, Wi-Fi Rumah, Kampus, atau MiFi):</p>"
+      "<title>Stepping Grid Wi-Fi Setup</title></head><body style='font-family:sans-serif;padding:20px;max-width:420px;margin:auto;'>"
+      "<h2>Stepping Grid Trainer</h2><p>Status: " + currentNet + "</p>"
       "<form method='POST' action='/save-wifi'>"
-      "<label>Nama Wi-Fi (SSID)</label><input name='ssid' value='" + savedWifiSsid + "' required>"
-      "<label>Kata Sandi Wi-Fi</label><input name='pass' type='password' value='" + savedWifiPass + "' placeholder='Kosongkan jika Wi-Fi terbuka'>"
-      "<button type='submit'>Simpan & Hubungkan</button></form></div></body></html>";
+      "<label>Nama Wi-Fi (SSID)</label><input name='ssid' value='" + htmlEscape(savedWifiSsid) + "' required style='width:100%;padding:10px;margin:6px 0;'>"
+      "<label>Kata Sandi Wi-Fi</label><input name='pass' type='password' value='' placeholder='Masukkan sandi' style='width:100%;padding:10px;margin:6px 0;'>"
+      "<button type='submit' style='width:100%;padding:12px;'>Simpan & Hubungkan</button></form></body></html>";
     server.send(200, "text/html", html);
   });
 
   server.on("/save-wifi", HTTP_POST, []() {
+    if (!apPortalActive && !requireLocalPairing()) return;
     String newSsid = server.arg("ssid");
     String newPass = server.arg("pass");
     newSsid.trim();
-    if (newSsid.length() > 0) {
-      preferences.begin("sgt_wifi", false);
-      preferences.putString("ssid", newSsid);
-      preferences.putString("pass", newPass);
-      preferences.end();
-      server.send(200, "text/html",
-        "<html><body style='font-family:sans-serif;padding:24px;text-align:center;'>"
-        "<h2>Wi-Fi Tersimpan!</h2><p>Matras sedang menghubungkan ke <b>" + newSsid + "</b>...</p>"
-        "<p>Sambungkan HP Anda ke Wi-Fi yang sama lalu tekan Pindai Otomatis di aplikasi.</p></body></html>");
-      delay(1200);
-      ESP.restart();
-    } else {
+    if (newSsid.length() == 0) {
       server.send(400, "text/plain", "SSID tidak boleh kosong");
+      return;
     }
+    preferences.begin("sgt_wifi", false);
+    preferences.putString("ssid", newSsid);
+    preferences.putString("pass", newPass);
+    preferences.end();
+    server.send(200, "text/html",
+      "<html><body style='font-family:sans-serif;padding:24px;text-align:center;'>"
+      "<h2>Wi-Fi Tersimpan!</h2><p>Menghubungkan ke <b>" + htmlEscape(newSsid) + "</b>...</p></body></html>");
+    delay(1200);
+    ESP.restart();
   });
 
   server.on("/status", HTTP_GET, []() {
-    server.sendHeader("Access-Control-Allow-Origin", "*");
     server.send(200, "application/json", buildStatusJson());
   });
 
-  server.on("/mode", HTTP_ANY, []() {
-    server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.on("/mode", HTTP_POST, []() {
+    if (!requireLocalPairing()) return;
     if (server.hasArg("m") && currentState == STATE_MENU) {
       int m = server.arg("m").toInt();
       if (m >= 0 && m <= 2) {
         currentMode = m;
         displayMenu();
-        if (m == 0) playSound(AUDIO_MODE_FSST);
-        else if (m == 1) playSound(AUDIO_MODE_LATERAL);
-        else playSound(AUDIO_MODE_REACTIVE);
+        playSound(m == 0 ? AUDIO_MODE_FSST : (m == 1 ? AUDIO_MODE_LATERAL : AUDIO_MODE_REACTIVE));
       }
     }
     server.send(200, "application/json", buildStatusJson());
   });
 
-  server.on("/start", HTTP_ANY, []() {
-    server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.on("/start", HTTP_POST, []() {
+    if (!requireLocalPairing()) return;
     if (server.hasArg("m")) {
       int m = server.arg("m").toInt();
       if (m >= 0 && m <= 2) currentMode = m;
@@ -328,8 +403,11 @@ void setupWebServerRoutes() {
     server.send(200, "application/json", buildStatusJson());
   });
 
-  server.on("/stop", HTTP_ANY, []() {
-    server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.on("/stop", HTTP_POST, []() {
+    if (!requireLocalPairing()) return;
+    if (remoteActiveSessionId > 0 && currentState == STATE_RUNNING) {
+      remoteStopPending = true;
+    }
     currentState = STATE_MENU;
     displayMenu();
     server.send(200, "application/json", buildStatusJson());
@@ -337,7 +415,6 @@ void setupWebServerRoutes() {
 
   server.begin();
   udp.begin(UDP_DISCOVERY_PORT);
-  Serial.println("[NET] HTTP Server (80) & UDP Auto-Discovery (4210) aktif!");
 }
 
 void handleLocalNetwork() {
@@ -346,263 +423,230 @@ void handleLocalNetwork() {
 }
 
 // ============================================================================
-// 6. FUNGSI IOT & CLOUD SUPABASE
+// 6. AUTHENTICATED CLOUD SYNC (TLS VALIDATED + NO SERVICE_ROLE KEY)
 // ============================================================================
+bool configureSecureClient(WiFiClientSecure& client) {
+  if (strlen_P(SGT_SUPABASE_ROOT_CA) < 64 || !ntpSynced) {
+    return false;
+  }
+  client.setCACert(SGT_SUPABASE_ROOT_CA);
+  return true;
+}
+
+bool cloudReady() {
+  return (WiFi.status() == WL_CONNECTED)
+      && strlen(SGT_SUPABASE_BASE_URL) > 8
+      && strlen(SGT_DEVICE_API_KEY) >= 16;
+}
+
+void sendHeartbeat() {
+  if (!cloudReady()) return;
+  WiFiClientSecure client;
+  if (!configureSecureClient(client)) return;
+  HTTPClient http;
+  http.setTimeout(3000);
+  String url = String(SGT_SUPABASE_BASE_URL) + "/functions/v1/device-heartbeat";
+  if (http.begin(client, url)) {
+    http.addHeader("Content-Type", "application/json");
+    http.addHeader("X-Device-Key", SGT_DEVICE_API_KEY);
+    StaticJsonDocument<256> doc;
+    doc["device_code"] = DEVICE_CODE;
+    doc["firmware_version"] = FIRMWARE_VERSION;
+    doc["status"] = "online";
+    doc["dropped_events"] = droppedEventsCount;
+    String payload;
+    serializeJson(doc, payload);
+    http.POST(payload);
+    http.end();
+  }
+}
+
+void flushTelemetryQueue() {
+  if (!cloudReady() || qCount == 0) return;
+  WiFiClientSecure client;
+  if (!configureSecureClient(client)) return;
+  HTTPClient http;
+  http.setTimeout(2500);
+  String url = String(SGT_SUPABASE_BASE_URL) + "/functions/v1/device-sync";
+
+  // Send at most 1 queued step event per flush tick to keep sensor loop responsive
+  StepEvent& ev = stepQueue[qHead];
+  if (http.begin(client, url)) {
+    http.addHeader("Content-Type", "application/json");
+    http.addHeader("X-Device-Key", SGT_DEVICE_API_KEY);
+
+    StaticJsonDocument<384> doc;
+    doc["action"] = "record_step";
+    doc["session_id"] = ev.sessionId;
+    doc["position_id"] = ev.positionId;
+    doc["step_number"] = ev.stepNumber;
+    doc["event_type"] = ev.eventType;
+    doc["is_correct"] = ev.isCorrect;
+    if (ev.reactionTimeMs >= 0) doc["reaction_time_ms"] = ev.reactionTimeMs;
+    if (ev.eventAtIso[0] != '\0') doc["event_at"] = ev.eventAtIso;
+
+    String payload;
+    serializeJson(doc, payload);
+    int code = http.POST(payload);
+    http.end();
+    if (code == 200) {
+      qHead = (qHead + 1) % STEP_QUEUE_CAP;
+      qCount--;
+    }
+  }
+}
+
+void finalizeRemoteSession(const char* action) {
+  if (!cloudReady() || remoteActiveSessionId <= 0) return;
+  WiFiClientSecure client;
+  if (!configureSecureClient(client)) return;
+  HTTPClient http;
+  http.setTimeout(3000);
+  String url = String(SGT_SUPABASE_BASE_URL) + "/functions/v1/device-sync";
+  if (http.begin(client, url)) {
+    http.addHeader("Content-Type", "application/json");
+    http.addHeader("X-Device-Key", SGT_DEVICE_API_KEY);
+    StaticJsonDocument<192> doc;
+    doc["action"] = action;
+    doc["session_id"] = remoteActiveSessionId;
+    String payload;
+    serializeJson(doc, payload);
+    int code = http.POST(payload);
+    http.end();
+    if (code == 200) {
+      remoteCompletionPending = false;
+      remoteStopPending = false;
+      remoteActiveSessionId = 0;
+    }
+  }
+}
+
+void pollRemoteCommands() {
+  if (!cloudReady() || currentState != STATE_MENU) return;
+  WiFiClientSecure client;
+  if (!configureSecureClient(client)) return;
+  HTTPClient http;
+  http.setTimeout(2500);
+  String url = String(SGT_SUPABASE_BASE_URL) + "/functions/v1/device-sync";
+
+  if (http.begin(client, url)) {
+    http.addHeader("Content-Type", "application/json");
+    http.addHeader("X-Device-Key", SGT_DEVICE_API_KEY);
+    int code = http.POST("{\"action\":\"poll_session\"}");
+    if (code == 200) {
+      String resp = http.getString();
+      http.end();
+
+      StaticJsonDocument<2048> doc;
+      if (deserializeJson(doc, resp) == DeserializationError::Ok && !doc["session"].isNull()) {
+        JsonObject sess = doc["session"];
+        long sid = sess["session_id"] | 0L;
+        int reqModeId = sess["mode_id"] | 1;
+        JsonObject cfg = sess["session_config"];
+
+        remoteActiveSessionId = sid;
+        currentMode = constrain(reqModeId - 1, 0, 2);
+        sessionTempoMs = cfg["target_tempo_ms"] | 1500UL;
+        sessionTimeoutMs = cfg["step_timeout_ms"] | 10000UL;
+        sessionTotalTargets = cfg["total_targets"] | 20;
+        sessionRepetitions = cfg["mode_parameters"]["repetitions"] | 1;
+
+        JsonArray posArr = cfg["layout"]["tile_position"].as<JsonArray>();
+        for (JsonObject p : posArr) {
+          int port = p["port_number"] | 0;
+          int pid = p["position_id"] | 0;
+          if (port >= 1 && port <= 4 && pid > 0) tilePositionIds[port] = pid;
+        }
+
+        // Acknowledge start_session (transition waiting -> running)
+        if (http.begin(client, url)) {
+          http.addHeader("Content-Type", "application/json");
+          http.addHeader("X-Device-Key", SGT_DEVICE_API_KEY);
+          StaticJsonDocument<128> startDoc;
+          startDoc["action"] = "start_session";
+          startDoc["session_id"] = sid;
+          String startPayload;
+          serializeJson(startDoc, startPayload);
+          int startCode = http.POST(startPayload);
+          http.end();
+          if (startCode == 200) {
+            lcd.clear();
+            lcd.setCursor(0, 0);
+            lcd.print("MULAI DARI HP...");
+            playSound(AUDIO_BEEP);
+            resetSessionVariables();
+            currentState = STATE_RUNNING;
+          }
+        }
+      }
+      return;
+    }
+    http.end();
+  }
+}
+
 void checkWiFiConnection() {
   if (WiFi.status() == WL_CONNECTED) {
     if (!wifiIsConnected) {
       wifiIsConnected = true;
-      Serial.print("[WIFI] Terhubung ke ");
-      Serial.print(WiFi.SSID());
-      Serial.print(" | IP: ");
-      Serial.println(WiFi.localIP());
       MDNS.begin("steppinggrid");
+      configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+    }
+    if (!ntpSynced && time(nullptr) > 1700000000) {
+      ntpSynced = true;
     }
   } else {
     wifiIsConnected = false;
   }
 }
 
-void sendHeartbeat() {
-  if (WiFi.status() != WL_CONNECTED) return;
-
-  WiFiClientSecure client;
-  client.setInsecure();
-  HTTPClient http;
-  http.setTimeout(3000);
-
-  String url = String(SUPABASE_URL) + "/device?device_code=eq." + DEVICE_CODE;
-  if (http.begin(client, url)) {
-    http.addHeader("Content-Type", "application/json");
-    http.addHeader("apikey", SUPABASE_KEY);
-    http.addHeader("Authorization", String("Bearer ") + SUPABASE_KEY);
-    http.addHeader("Prefer", "return=minimal");
-
-    String jsonPayload = "{\"status\":\"online\",\"firmware_version\":\"" + String(FIRMWARE_VERSION) + "\"}";
-    http.PATCH(jsonPayload);
-    http.end();
-  }
-}
-
-void uploadSessionToCloud(int modeIndex, unsigned long durationMs, unsigned long avgRtMs, int totalSteps) {
-  if (WiFi.status() != WL_CONNECTED) return;
-
-  lcd.setCursor(0, 1);
-  lcd.print("SYNC CLOUD...   ");
-
-  WiFiClientSecure client;
-  client.setInsecure();
-  HTTPClient http;
-  http.setTimeout(4000);
-
-  int modeDbId = modeIndex + 1;
-  String sessionUrl = String(SUPABASE_URL) + "/training_session";
-  long newSessionId = remoteActiveSessionId;
-
-  if (newSessionId == 0) {
-    if (http.begin(client, sessionUrl)) {
-      http.addHeader("Content-Type", "application/json");
-      http.addHeader("apikey", SUPABASE_KEY);
-      http.addHeader("Authorization", String("Bearer ") + SUPABASE_KEY);
-      http.addHeader("Prefer", "return=representation");
-
-      StaticJsonDocument<256> doc;
-      doc["user_id"] = 1;
-      doc["device_id"] = DEVICE_ID_DB;
-      doc["mode_id"] = modeDbId;
-      doc["session_status"] = "completed";
-
-      String payload;
-      serializeJson(doc, payload);
-      int httpCode = http.POST(payload);
-      if (httpCode == 201 || httpCode == 200) {
-        String resp = http.getString();
-        StaticJsonDocument<512> respDoc;
-        deserializeJson(respDoc, resp);
-        if (respDoc.is<JsonArray>() && respDoc.size() > 0) {
-          newSessionId = respDoc[0]["session_id"];
-        }
-      }
-      http.end();
-    }
-  } else {
-    String patchUrl = String(SUPABASE_URL) + "/training_session?session_id=eq." + String(newSessionId);
-    if (http.begin(client, patchUrl)) {
-      http.addHeader("Content-Type", "application/json");
-      http.addHeader("apikey", SUPABASE_KEY);
-      http.addHeader("Authorization", String("Bearer ") + SUPABASE_KEY);
-      http.addHeader("Prefer", "return=minimal");
-      http.PATCH("{\"session_status\":\"completed\"}");
-      http.end();
-    }
-  }
-
-  if (newSessionId > 0) {
-    String resultUrl = String(SUPABASE_URL) + "/session_result";
-    if (http.begin(client, resultUrl)) {
-      http.addHeader("Content-Type", "application/json");
-      http.addHeader("apikey", SUPABASE_KEY);
-      http.addHeader("Authorization", String("Bearer ") + SUPABASE_KEY);
-      http.addHeader("Prefer", "return=minimal");
-
-      StaticJsonDocument<256> resDoc;
-      resDoc["session_id"] = newSessionId;
-      resDoc["total_steps"] = totalSteps;
-      resDoc["correct_steps"] = totalSteps;
-      resDoc["incorrect_steps"] = 0;
-      resDoc["accuracy_percent"] = 100.00;
-      resDoc["avg_response_time_ms"] = (modeIndex == 2) ? avgRtMs : (durationMs / (totalSteps > 0 ? totalSteps : 1));
-      resDoc["bilateral_symmetry_percent"] = 50.00;
-
-      String resPayload;
-      serializeJson(resDoc, resPayload);
-      http.POST(resPayload);
-      http.end();
-    }
-  }
-
-  lcd.setCursor(0, 1);
-  lcd.print("SYNC BERHASIL!  ");
-  delay(1000);
-}
-
-void pollRemoteCommands() {
-  if (WiFi.status() != WL_CONNECTED || currentState != STATE_MENU) return;
-
-  WiFiClientSecure client;
-  client.setInsecure();
-  HTTPClient http;
-  http.setTimeout(2500);
-
-  String checkUrl = String(SUPABASE_URL) + "/training_session?session_status=eq.waiting&device_id=eq." + String(DEVICE_ID_DB) + "&order=created_at.desc&limit=1";
-  if (http.begin(client, checkUrl)) {
-    http.addHeader("apikey", SUPABASE_KEY);
-    http.addHeader("Authorization", String("Bearer ") + SUPABASE_KEY);
-
-    int httpCode = http.GET();
-    if (httpCode == 200) {
-      String resp = http.getString();
-      StaticJsonDocument<512> doc;
-      deserializeJson(doc, resp);
-      if (doc.is<JsonArray>() && doc.size() > 0) {
-        remoteActiveSessionId = doc[0]["session_id"];
-        int reqModeId = doc[0]["mode_id"];
-        if (reqModeId >= 1 && reqModeId <= 3) currentMode = reqModeId - 1;
-
-        http.end();
-        String updateUrl = String(SUPABASE_URL) + "/training_session?session_id=eq." + String(remoteActiveSessionId);
-        if (http.begin(client, updateUrl)) {
-          http.addHeader("Content-Type", "application/json");
-          http.addHeader("apikey", SUPABASE_KEY);
-          http.addHeader("Authorization", String("Bearer ") + SUPABASE_KEY);
-          http.PATCH("{\"session_status\":\"in_progress\"}");
-          http.end();
-        }
-
-        lcd.clear();
-        lcd.setCursor(0, 0);
-        lcd.print("MULAI DARI HP...");
-        playSound(AUDIO_BEEP);
-        delay(800);
-        resetSessionVariables();
-        currentState = STATE_RUNNING;
-        return;
-      }
-    }
-    http.end();
-  }
-}
-
-// ============================================================================
-// 7. SETUP UTAMA (MENDUKUNG WI-FI APAPUN)
-// ============================================================================
 void startSetupAccessPoint() {
   WiFi.mode(WIFI_AP_STA);
   WiFi.softAP(SETUP_AP_SSID);
   apPortalActive = true;
-  Serial.print("[AP] Portal Wi-Fi aktif! Hubungkan HP ke: ");
-  Serial.print(SETUP_AP_SSID);
-  Serial.print(" -> http://");
-  Serial.println(WiFi.softAPIP());
-
   lcd.clear();
   lcd.setCursor(0, 0);
   lcd.print("SETUP WIFI AP:  ");
   lcd.setCursor(0, 1);
   lcd.print("192.168.4.1     ");
-  delay(2000);
 }
 
 void setup() {
   Serial.begin(115200);
-  delay(200);
-
   pinMode(PIN_DATA, OUTPUT);
   pinMode(PIN_CLOCK, OUTPUT);
   pinMode(PIN_LATCH, OUTPUT);
-  updateLEDs(LED_OFF);
-
   pinMode(PIN_SENSOR_U1, INPUT_PULLUP);
   pinMode(PIN_SENSOR_U2, INPUT_PULLUP);
   pinMode(PIN_SENSOR_U3, INPUT_PULLUP);
   pinMode(PIN_SENSOR_U4, INPUT_PULLUP);
+  updateLEDs(LED_OFF);
 
   Wire.begin(21, 22);
   lcd.init();
   lcd.backlight();
-  lcd.setCursor(0, 0);
-  lcd.print(" STEPPING GRID ");
-  lcd.setCursor(0, 1);
-  lcd.print("  SYSTEM READY ");
-
   FPSERIAL.begin(9600, SERIAL_8N1, 16, 17);
   if (dfplayer.begin(FPSERIAL)) {
-    dfplayer.volume(25);
     dfPlayerReady = true;
+    dfplayer.volume(22);
     playSound(AUDIO_WELCOME);
   }
 
-  // Muat Wi-Fi tersimpan dari NVS Flash (atau gunakan default awal)
   preferences.begin("sgt_wifi", true);
-  savedWifiSsid = preferences.getString("ssid", DEFAULT_WIFI_SSID);
-  savedWifiPass = preferences.getString("pass", DEFAULT_WIFI_PASSWORD);
+  savedWifiSsid = preferences.getString("ssid", String(SGT_WIFI_SSID));
+  savedWifiPass = preferences.getString("pass", String(SGT_WIFI_PASSWORD));
   preferences.end();
 
-  // Tahan Ubin 1 + Ubin 4 saat menyalakan alat untuk langsung membuka Portal Ganti Wi-Fi
-  bool forceSetupPortal = isTileStepped(1) && isTileStepped(4);
-
-  if (forceSetupPortal) {
+  if (savedWifiSsid.length() == 0 || (isTileStepped(1) && isTileStepped(4))) {
     startSetupAccessPoint();
   } else {
-    lcd.clear();
-    lcd.setCursor(0, 0);
-    lcd.print("WIFI CONNECTING ");
-    lcd.setCursor(0, 1);
-    lcd.print(savedWifiSsid.substring(0, 16));
-
     WiFi.mode(WIFI_STA);
     WiFi.begin(savedWifiSsid.c_str(), savedWifiPass.c_str());
-
-    int wifiAttempts = 0;
-    while (WiFi.status() != WL_CONNECTED && wifiAttempts < 20) {
-      delay(400);
-      wifiAttempts++;
-      Serial.print(".");
+    unsigned long attemptStart = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - attemptStart < 10000) {
+      delay(250);
     }
-    Serial.println();
-
-    if (WiFi.status() == WL_CONNECTED) {
-      wifiIsConnected = true;
-      MDNS.begin("steppinggrid");
-      lcd.clear();
-      lcd.setCursor(0, 0);
-      lcd.print("WIFI TERHUBUNG! ");
-      lcd.setCursor(0, 1);
-      lcd.print(WiFi.localIP().toString());
-      delay(2000);
-      sendHeartbeat();
-    } else {
-      wifiIsConnected = false;
+    if (WiFi.status() != WL_CONNECTED) {
       startSetupAccessPoint();
     }
   }
@@ -611,121 +655,70 @@ void setup() {
   displayMenu();
 }
 
-// ============================================================================
-// 8. LOGIKA 3 MODE LATIHAN
-// ============================================================================
-void runFSSTMode() {
-  int targetTile = fsstSequence[currentStepIndex];
-  currentTargetTile = targetTile;
-  updateLEDs(getLEDPattern(targetTile));
-
-  lcd.setCursor(0, 0);
-  lcd.print("MODE: FSST 2x2  ");
-  lcd.setCursor(0, 1);
-  lcd.print("TARGET: UBIN ");
-  lcd.print(targetTile);
-  lcd.print("  ");
-
-  if (isTileStepped(targetTile)) {
-    playSound(AUDIO_BEEP);
-    delay(150);
-    while (isTileStepped(targetTile)) {
-      handleLocalNetwork();
-      delay(10);
-    }
-
-    currentStepIndex++;
-    if (currentStepIndex >= FSST_TOTAL_STEPS) {
-      totalElapsedTime = millis() - startTime;
-      currentState = STATE_FINISHED;
-    }
+void recordStepAndAdvance(int steppedTile, bool isCorrect, const char* eventType, long rtMs) {
+  currentStepNumber++;
+  if (remoteActiveSessionId > 0) {
+    int posId = tilePositionIds[constrain(steppedTile, 1, 4)];
+    enqueueStepEvent(remoteActiveSessionId, posId, currentStepNumber, eventType, isCorrect, rtMs);
+  }
+  if (currentStepNumber >= sessionTotalTargets) {
+    totalElapsedTime = millis() - startTime;
+    currentState = STATE_FINISHED;
+    remoteCompletionPending = (remoteActiveSessionId > 0);
+  } else if (currentMode == 2) {
+    isWaitingForHome = true;
+    currentTargetTile = 1;
+    targetShownAt = millis();
+  } else {
+    currentTargetTile = nextTargetForStep(currentStepNumber);
+    targetShownAt = millis();
   }
 }
 
-void runLateralMode() {
-  int targetTile = lateralSequence[currentStepIndex];
-  currentTargetTile = targetTile;
-  updateLEDs(getLEDPattern(targetTile));
-
+void runActiveSessionStep() {
+  updateLEDs(getLEDPattern(currentTargetTile));
   lcd.setCursor(0, 0);
-  lcd.print("MODE: LATERAL1x4");
-  lcd.setCursor(0, 1);
-  lcd.print("TARGET: UBIN ");
-  lcd.print(targetTile);
-  lcd.print("  ");
-
-  if (isTileStepped(targetTile)) {
-    playSound(AUDIO_BEEP);
-    if (currentStepIndex == 3) {
-      playSound(AUDIO_TURNBACK);
-    }
-
-    delay(150);
-    while (isTileStepped(targetTile)) {
-      handleLocalNetwork();
-      delay(10);
-    }
-
-    currentStepIndex++;
-    if (currentStepIndex >= LATERAL_TOTAL_STEPS) {
-      totalElapsedTime = millis() - startTime;
-      currentState = STATE_FINISHED;
-    }
-  }
-}
-
-void runReactiveMode() {
-  lcd.setCursor(0, 0);
-  lcd.print("REACTIVE  R:");
-  lcd.print(reactiveRoundsCompleted + 1);
+  lcd.print("S:");
+  lcd.print(currentStepNumber);
   lcd.print("/");
-  lcd.print(TOTAL_REACTIVE_ROUNDS);
-  lcd.print(" ");
+  lcd.print(sessionTotalTargets);
+  lcd.print(" T:");
+  lcd.print(currentTargetTile);
+  lcd.print("      ");
 
-  if (isWaitingForHome) {
-    updateLEDs(LED_U1);
+  if (currentMode == 2 && isWaitingForHome) {
     lcd.setCursor(0, 1);
     lcd.print("STANDBY: UBIN 1 ");
-
     if (isTileStepped(1)) {
       playSound(AUDIO_BEEP);
       isWaitingForHome = false;
       currentTargetTile = random(2, 5);
-      updateLEDs(getLEDPattern(currentTargetTile));
-      reactionStartTime = millis();
-      delay(200);
-    }
-  } else {
-    lcd.setCursor(0, 1);
-    lcd.print("TARGET : UBIN ");
-    lcd.print(currentTargetTile);
-    lcd.print(" ");
-
-    if (isTileStepped(currentTargetTile)) {
-      unsigned long reactionTime = millis() - reactionStartTime;
-      totalReactionTime += reactionTime;
-      playSound(AUDIO_BEEP);
-
-      reactiveRoundsCompleted++;
-      isWaitingForHome = true;
-
+      targetShownAt = millis();
       delay(150);
-      while (isTileStepped(currentTargetTile)) {
-        handleLocalNetwork();
-        delay(10);
-      }
+    }
+    return;
+  }
 
-      if (reactiveRoundsCompleted >= TOTAL_REACTIVE_ROUNDS) {
-        totalElapsedTime = totalReactionTime / TOTAL_REACTIVE_ROUNDS;
-        currentState = STATE_FINISHED;
-      }
+  // Timeout event
+  if (millis() - targetShownAt >= sessionTimeoutMs) {
+    recordStepAndAdvance(currentTargetTile, false, "timeout", -1);
+    return;
+  }
+
+  int stepped = readAnySteppedTile();
+  if (stepped > 0) {
+    long rt = (long)(millis() - targetShownAt);
+    bool correct = (stepped == currentTargetTile);
+    playSound(AUDIO_BEEP);
+    recordStepAndAdvance(stepped, correct, correct ? "target_hit" : "wrong_step", correct ? rt : -1);
+    delay(120);
+    while (readAnySteppedTile() > 0) {
+      handleLocalNetwork();
+      delay(10);
     }
   }
 }
 
-// ============================================================================
-// 9. MAIN LOOP
-// ============================================================================
 void loop() {
   handleLocalNetwork();
   checkWiFiConnection();
@@ -735,99 +728,65 @@ void loop() {
     sendHeartbeat();
   }
 
+  if (millis() - lastFlushTime >= FLUSH_INTERVAL_MS) {
+    lastFlushTime = millis();
+    if (qCount > 0) {
+      flushTelemetryQueue();
+    } else if (remoteCompletionPending) {
+      finalizeRemoteSession("complete_session");
+    } else if (remoteStopPending) {
+      finalizeRemoteSession("stop_session");
+    }
+  }
+
   if (currentState == STATE_MENU) {
     if (millis() - lastPollTime >= REMOTE_POLL_INTERVAL) {
       lastPollTime = millis();
       pollRemoteCommands();
     }
-
-    if (isTileStepped(1)) {
-      currentMode = 0;
+    int stepped = readAnySteppedTile();
+    if (stepped >= 1 && stepped <= 3) {
+      currentMode = stepped - 1;
       displayMenu();
-      playSound(AUDIO_MODE_FSST);
-      delay(200);
-      while (isTileStepped(1)) { handleLocalNetwork(); delay(10); }
-    }
-    else if (isTileStepped(2)) {
-      currentMode = 1;
-      displayMenu();
-      playSound(AUDIO_MODE_LATERAL);
-      delay(200);
-      while (isTileStepped(2)) { handleLocalNetwork(); delay(10); }
-    }
-    else if (isTileStepped(3)) {
-      currentMode = 2;
-      displayMenu();
-      playSound(AUDIO_MODE_REACTIVE);
-      delay(200);
-      while (isTileStepped(3)) { handleLocalNetwork(); delay(10); }
-    }
-    else if (isTileStepped(4)) {
+      playSound(stepped == 1 ? AUDIO_MODE_FSST : (stepped == 2 ? AUDIO_MODE_LATERAL : AUDIO_MODE_REACTIVE));
+      delay(180);
+      while (readAnySteppedTile() > 0) { handleLocalNetwork(); delay(10); }
+    } else if (stepped == 4) {
       playSound(AUDIO_BEEP);
-      delay(200);
-      while (isTileStepped(4)) { handleLocalNetwork(); delay(10); }
+      delay(180);
+      while (readAnySteppedTile() > 0) { handleLocalNetwork(); delay(10); }
       remoteActiveSessionId = 0;
       resetSessionVariables();
       currentState = STATE_RUNNING;
     }
-  }
-  else if (currentState == STATE_RUNNING) {
-    if (currentMode == 0)      runFSSTMode();
-    else if (currentMode == 1) runLateralMode();
-    else if (currentMode == 2) runReactiveMode();
-  }
-  else if (currentState == STATE_FINISHED) {
+  } else if (currentState == STATE_RUNNING) {
+    runActiveSessionStep();
+  } else if (currentState == STATE_FINISHED) {
     updateLEDs(LED_OFF);
     playSound(AUDIO_FINISH);
-
     lcd.clear();
     lcd.setCursor(0, 0);
     lcd.print("LATIHAN SELESAI!");
     lcd.setCursor(0, 1);
+    lcd.print("SYNC TELEMETRI..");
 
-    if (currentMode == 2) {
-      lcd.print("AVG RT: ");
-      lcd.print(totalElapsedTime / 1000.0, 2);
-      lcd.print(" dtk");
-    } else {
-      lcd.print("WAKTU : ");
-      lcd.print(totalElapsedTime / 1000.0, 2);
-      lcd.print(" dtk");
-    }
-
-    // Tetap layani polling /status agar HP tahu sesi telah selesai
-    unsigned long waitEnd = millis() + 1800;
-    while (millis() < waitEnd) {
+    // Wait briefly for queue flush before returning to menu.
+    // Never report complete_session if any event was dropped or remains unsynced!
+    unsigned long waitEnd = millis() + 2000;
+    while (millis() < waitEnd && (qCount > 0 || remoteCompletionPending)) {
       handleLocalNetwork();
+      flushTelemetryQueue();
+      if (qCount == 0 && remoteCompletionPending && droppedEventsCount == 0) {
+        finalizeRemoteSession("complete_session");
+      }
       delay(20);
     }
 
-    int totalStepsCount = (currentMode == 0) ? FSST_TOTAL_STEPS : ((currentMode == 1) ? LATERAL_TOTAL_STEPS : TOTAL_REACTIVE_ROUNDS);
-    uploadSessionToCloud(currentMode, totalElapsedTime, totalElapsedTime, totalStepsCount);
-
-    lcd.clear();
-    lcd.setCursor(0, 0);
-    if (currentMode == 2) {
-      lcd.print("AVG RT: ");
-      lcd.print(totalElapsedTime / 1000.0, 2);
-      lcd.print("s");
-    } else {
-      lcd.print("WAKTU : ");
-      lcd.print(totalElapsedTime / 1000.0, 2);
-      lcd.print("s");
-    }
-    lcd.setCursor(0, 1);
-    lcd.print("INJAK UBIN=MENU ");
-
-    while (!isTileStepped(1) && !isTileStepped(2) && !isTileStepped(3) && !isTileStepped(4)) {
-      handleLocalNetwork();
-      delay(20);
-    }
-
-    delay(200);
-    while (isTileStepped(1) || isTileStepped(2) || isTileStepped(3) || isTileStepped(4)) {
-      handleLocalNetwork();
-      delay(10);
+    if (remoteCompletionPending && (qCount > 0 || droppedEventsCount > 0)) {
+      lcd.setCursor(0, 1);
+      lcd.print("SYNC TAK LENGKAP");
+      finalizeRemoteSession("stop_session");
+      delay(1200);
     }
 
     currentState = STATE_MENU;
