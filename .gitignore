@@ -54,3 +54,33 @@ __pycache__/
 env/
 venv/
 *.apk
+
+# Local AI agent configuration
+.agent/
+/stepping-grid-uiux-senior/
+/stepping_grid_uiux_handoff/
+/.ux-local/
+/.markdown-collab/
+
+# Local archives and handoff documents
+*.zip
+PROJECT_CONTEXT.md
+
+# Local credentials and environment configuration
+secrets.h
+.env*
+!.env.example
+!.env.*.example
+key.properties
+*.jks
+*.keystore
+
+# Temporary files, build artifacts, and local caches
+*.tmp
+*.temp
+*.bak
+*.aab
+Thumbs.db
+.gradle/
+local.properties
+/android/build/
