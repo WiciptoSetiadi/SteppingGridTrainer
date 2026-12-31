@@ -39,6 +39,9 @@ def test_prediction_engine_positive_trend():
     assert result.predicted_value > 0.0
     assert result.confidence_score > 0.0
     assert result.model_version == "linreg-v1"
+    assert result.prediction_unit == "sessions"
+    assert result.predicted_value == 2.0
+    assert round(result.confidence_score, 3) == 0.496
 
 def test_prediction_engine_declining_or_flat_trend():
     history = [
